@@ -7,12 +7,15 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "Document.h"
 #include "Index.h"
 #include "Indexer.h"
+#include "Json.h"
+#include "McpServer.h"
 #include "PdfCrypt.h"
 #include "PdfFont.h"
 #include "Readers.h"
@@ -617,6 +620,92 @@ void testFilter() {
     CHECK(parseDate("2028-02-29", dummy));
 }
 
+void testJson() {
+    Json j = Json::parse(" {\"a\": [1, -2.5e1, true, null], \"한글\": \"줄\\n\\uAC00\\uD83D\\uDE00\"} ");
+    CHECK(j["a"].items().size() == 4 && j["a"].items()[1].asNumber() == -25);
+    CHECK(j["한글"].asString() == "줄\n가\xF0\x9F\x98\x80");
+    CHECK(j["없음"].isNull() && !j.has("없음"));
+    CHECK(Json::parse(j.dump()).dump() == j.dump());
+    CHECK(Json("\x01\"\\").dump() == "\"\\u0001\\\"\\\\\"");
+    CHECK(isValidUtf8(Json("\xFF깨짐").dump()));
+    CHECK(Json(3).dump() == "3" && Json(0.5).dump() == "0.5");
+    for (const char* bad : {"", "{", "[1,]", "{\"a\"}", "01", "tru", "\"\\x\"", "1 2", "{\"a\":1,}", "\"\n\"", "nan"}) {
+        bool threw = false;
+        try {
+            Json::parse(bad);
+        } catch (const JsonError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    bool deep = false;
+    try {
+        Json::parse(std::string(100000, '['));
+    } catch (const JsonError&) {
+        deep = true;
+    }
+    CHECK(deep);
+}
+
+void testMcp() {
+    TempDir dir("hanseek_test_mcp");
+    std::filesystem::path a = dir.write("docs/예산.txt", "2026년 예산을 집행한 결과\n둘째 문단\n");
+    dir.write("docs/회의.txt", "회의록");
+    dir.write("secret.txt", "색인 밖 문서");
+    IndexReport report;
+    std::filesystem::path db = dir.path() / "t.idx";
+    buildIndex(dir.path() / "docs", report).save(db);
+    McpServer server(db);
+    auto call = [&](const std::string& line) { return Json::parse(server.handleLine(line)); };
+    auto tool = [&](const std::string& name, Json args) {
+        Json req = Json::object({{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"},
+                                 {"params", Json::object({{"name", name}, {"arguments", args}})}});
+        return call(req.dump())["result"];
+    };
+    auto text = [](const Json& r) { return r["content"].items().at(0)["text"].asString(); };
+
+    Json init = call(R"({"jsonrpc":"2.0","id":"x","method":"initialize","params":{"protocolVersion":"2025-03-26"}})");
+    CHECK(init["id"].asString() == "x" && init["result"]["protocolVersion"].asString() == "2025-03-26");
+    CHECK(init["result"]["serverInfo"]["name"].asString() == "hanseek");
+    init = call(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}})");
+    CHECK(init["result"]["protocolVersion"].asString() == "2025-06-18");
+    CHECK(server.handleLine(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").empty());
+    CHECK(call(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})")["result"]["tools"].items().size() == 2);
+
+    Json r = tool("search", Json::object({{"query", "예산 집행"}}));
+    CHECK(!r["isError"].asBool() && text(r).find("예산.txt") != std::string::npos);
+    CHECK(text(r).find("[문단 1]") != std::string::npos);
+    r = tool("search", Json::object({{"query", "예산"}, {"type", "pdf"}}));
+    CHECK(text(r).find("문서 0개") == 0);
+    r = tool("get_text", Json::object({{"path", canonicalUtf8(a)}, {"from", 2}}));
+    CHECK(!r["isError"].asBool() && text(r).find("2: 둘째 문단") != std::string::npos);
+    CHECK(text(r).find("1: 2026") == std::string::npos);
+
+    // 오류 처리
+    CHECK(tool("get_text", Json::object({{"path", canonicalUtf8(dir.path() / "secret.txt")}}))["isError"].asBool());
+    CHECK(tool("search", Json::object())["isError"].asBool());
+    CHECK(tool("search", Json::object({{"query", "예산"}, {"limit", 0}}))["isError"].asBool());
+    CHECK(tool("search", Json::object({{"query", "예산"}, {"after", "어제"}}))["isError"].asBool());
+    CHECK(call("{깨진 JSON")["error"]["code"].asNumber() == -32700);
+    CHECK(call("[]")["error"]["code"].asNumber() == -32600);
+    CHECK(call(R"({"jsonrpc":"2.0","id":3,"method":"없음"})")["error"]["code"].asNumber() == -32601);
+    CHECK(call(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"x"}})")["error"]["code"].asNumber() == -32602);
+
+    // 색인이 바뀌면 다음 호출에 반영, 표준 입출력 처리
+    dir.write("docs/신규.txt", "추가된 예산 문서");
+    IndexReport report2;
+    updateIndex(Index::load(db), {dir.path() / "docs"}, report2).save(db);
+    CHECK(text(tool("search", Json::object({{"query", "예산"}}))).find("문서 2개") == 0);
+    std::istringstream in("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n\n{\"jsonrpc\":\"2.0\",\"method\":\"x\"}\n");
+    std::ostringstream out;
+    server.run(in, out);
+    CHECK(out.str() == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+    McpServer missing(dir.path() / "none.idx");
+    CHECK(Json::parse(missing.handleLine(
+              R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}}})"))
+              ["result"]["isError"].asBool());
+}
+
 void testPaths() {
     CHECK(isInside("/a/b/c.txt", "/a/b"));
     CHECK(!isInside("/a/bc/c.txt", "/a/b"));  // 이름 앞부분만 같은 폴더
@@ -653,6 +742,8 @@ int main(int argc, char** argv) {
         {"경로와 해시", testPaths},
         {"BM25 순위", testBm25},
         {"필터", testFilter},
+        {"JSON", testJson},
+        {"MCP 서버", testMcp},
         {"멀티스레드 색인", testThreads},
         {"증분 색인", testIncremental},
     };

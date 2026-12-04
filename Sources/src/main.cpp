@@ -3,6 +3,7 @@
 //   hanseek search <검색어> [--type 형식] [--folder 폴더] [--after 날짜] [--before 날짜] [--limit N] [--db 파일]
 //   hanseek extract <파일>
 //   hanseek stats [--db 파일]
+//   hanseek mcp [--db 파일]
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,12 +17,14 @@
 #include "Document.h"
 #include "Index.h"
 #include "Indexer.h"
+#include "McpServer.h"
 #include "Searcher.h"
 #include "Utf.h"
 
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #else
@@ -53,7 +56,8 @@ void printUsage() {
               << "  hanseek search <검색어> [필터] [--limit N] [--db 파일]\n"
               << "                                         색인에서 검색 (기본 10개)\n"
               << "  hanseek extract <파일>                 문서 한 개의 본문을 출력\n"
-              << "  hanseek stats [--db 파일]              색인 정보 출력\n\n"
+              << "  hanseek stats [--db 파일]              색인 정보 출력\n"
+              << "  hanseek mcp [--db 파일]                AI 에이전트용 MCP 서버 실행\n\n"
               << "필터:\n"
               << "  --type hwp,pdf        파일 형식\n"
               << "  --folder <폴더>       이 폴더 안의 문서만\n"
@@ -270,6 +274,16 @@ int cmdStats(const Options& opt) {
     return 0;
 }
 
+int cmdMcp(const Options& opt) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);  // 줄바꿈 변환 방지
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    std::ios::sync_with_stdio(false);
+    McpServer(std::filesystem::absolute(utf8ToPath(opt.db))).run(std::cin, std::cout);
+    return 0;
+}
+
 int run(const std::vector<std::string>& argv) {
     Options opt;
     if (!parseOptions(argv, opt) || opt.command == "help" || opt.command == "--help" || opt.command == "-h") {
@@ -281,6 +295,7 @@ int run(const std::vector<std::string>& argv) {
         if (opt.command == "search") return cmdSearch(opt);
         if (opt.command == "extract") return cmdExtract(opt);
         if (opt.command == "stats") return cmdStats(opt);
+        if (opt.command == "mcp") return cmdMcp(opt);
     } catch (const std::exception& e) {
         std::cerr << "오류: " << e.what() << "\n";
         return 1;
