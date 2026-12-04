@@ -33,6 +33,14 @@ public:
     static void parseSectionXml(const std::string& xml, Document& doc);
 };
 
+// PDF 문서: 쪽별 본문
+class PdfReader : public DocumentReader {
+public:
+    std::string format() const override { return "pdf"; }
+    bool supports(const std::string& extension) const override { return extension == "pdf"; }
+    Document parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const override;
+};
+
 // 일반 텍스트(.txt, .md) 문서: 줄 하나를 문단 하나로 본다.
 class TextReader : public DocumentReader {
 public:

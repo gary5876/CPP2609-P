@@ -55,6 +55,7 @@ Document TextReader::parse(const std::filesystem::path& file, std::vector<unsign
 ReaderRegistry::ReaderRegistry() {
     readers_.push_back(std::make_unique<HwpReader>());
     readers_.push_back(std::make_unique<HwpxReader>());
+    readers_.push_back(std::make_unique<PdfReader>());
     readers_.push_back(std::make_unique<TextReader>());
 }
 

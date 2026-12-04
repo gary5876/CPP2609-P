@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,10 +45,10 @@ struct Options {
 };
 
 void printUsage() {
-    std::cout << "HanSeek: 한컴오피스 없이 HWP, HWPX 본문을 찾는 로컬 검색 엔진\n\n"
+    std::cout << "HanSeek: 한컴오피스 없이 HWP, HWPX, PDF 본문을 찾는 로컬 검색 엔진\n\n"
               << "사용법:\n"
               << "  hanseek index [폴더...] [--full] [--threads N] [--db 파일]\n"
-              << "                                         폴더 안의 HWP, HWPX, TXT 문서를 색인\n"
+              << "                                         폴더 안의 HWP, HWPX, PDF, TXT 문서를 색인\n"
               << "                                         다시 실행하면 바뀐 파일만 갱신 (폴더 생략 가능)\n"
               << "  hanseek search <검색어> [필터] [--limit N] [--db 파일]\n"
               << "                                         색인에서 검색 (기본 10개)\n"
@@ -229,7 +230,9 @@ int cmdSearch(const Options& opt) {
         std::cout << "\n" << ++rank << ". " << displayPath(d.path) << "  (일치 문단 " << hit.paragraphs.size() << "개)\n";
         std::size_t shown = 0;
         for (std::uint32_t p : hit.paragraphs) {
-            std::cout << "   - " << makeSnippet(index.paragraph(p), query.terms, open, close) << "\n";
+            std::cout << "   - ";
+            if (index.paragraphPage(p) > 0) std::cout << index.paragraphPage(p) << "쪽: ";
+            std::cout << makeSnippet(index.paragraph(p), query.terms, open, close) << "\n";
             if (++shown == 2) break;
         }
     }
@@ -253,15 +256,17 @@ int cmdExtract(const Options& opt) {
 
 int cmdStats(const Options& opt) {
     MappedIndex index(utf8ToPath(opt.db));
-    std::size_t hwp = 0, hwpx = 0, txt = 0;
-    for (const DocEntry& d : index.documents()) {
-        if (d.format == "hwp") ++hwp;
-        else if (d.format == "hwpx") ++hwpx;
-        else ++txt;
+    std::map<std::string, std::size_t> formats;
+    for (const DocEntry& d : index.documents()) ++formats[d.format];
+    std::cout << "색인 파일: " << opt.db << "\n문서: " << index.documents().size() << "개";
+    std::string separator = " (";
+    for (const auto& kv : formats) {
+        std::cout << separator << kv.first << " " << kv.second;
+        separator = ", ";
     }
-    std::cout << "색인 파일: " << opt.db << "\n문서: " << index.documents().size() << "개 (HWP " << hwp
-              << ", HWPX " << hwpx << ", 텍스트 " << txt << ")\n문단: " << index.paragraphCount()
-              << "개\n토큰 종류: " << index.tokenCount() << "개\n";
+    std::cout << (formats.empty() ? "" : ")") << "\n문단: " << index.paragraphCount()
+              << "개\n토큰 종류: " << index.tokenCount() << "개\n색인한 폴더:\n";
+    for (const std::string& r : index.roots()) std::cout << "  " << r << "\n";
     return 0;
 }
 

@@ -13,6 +13,8 @@
 #include "Document.h"
 #include "Index.h"
 #include "Indexer.h"
+#include "PdfCrypt.h"
+#include "PdfFont.h"
 #include "Readers.h"
 #include "Searcher.h"
 #include "Tokenizer.h"
@@ -163,7 +165,7 @@ void testHwpxFile() {
 
 void testUnsupported() {
     ReaderRegistry reg;
-    CHECK(reg.find(utf8ToPath("a.pdf")) == nullptr);
+    CHECK(reg.find(utf8ToPath("a.docx")) == nullptr);
     CHECK(reg.find(utf8ToPath("A.HWP")) != nullptr);  // 대문자 확장자
     bool threw = false;
     try {
@@ -179,6 +181,116 @@ void testUnsupported() {
         threw = true;
     }
     CHECK(threw);
+}
+
+// ---------------- PDF ----------------
+Bytes bytesOf(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+std::string hex(const Bytes& b) {
+    std::string out;
+    for (unsigned char c : b) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
+}
+
+// 본문 연산자를 담은 최소 PDF 생성. 상호 참조 표는 일부러 틀린 위치
+std::string miniPdf(const std::string& content) {
+    return "%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n"
+           "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1/Resources<</Font<</F1 5 0 R>>>>>> endobj\n"
+           "3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n"
+           "4 0 obj <</Length " + std::to_string(content.size()) + ">>\nstream\n" + content + "\nendstream endobj\n"
+           "5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>> endobj\n"
+           "trailer <</Root 1 0 R>>\nstartxref\n99999\n%%EOF";
+}
+
+std::vector<std::string> pdfParagraphs(const std::string& pdf) {
+    return PdfReader().parse("a.pdf", bytesOf(pdf)).paragraphs;
+}
+
+void testPdfFile() {
+    ReaderRegistry reg;
+    Document d = reg.read(fixture("pdf/notice.pdf"));
+    CHECK(d.format == "pdf" && d.paragraphs.size() == 4 && d.pages.size() == 4);
+    CHECK(!d.paragraphs.empty() && d.paragraphs[0] == "동아리 예산 집행 안내");
+    CHECK(anyParagraphHas(d, "7일 안에 제출해야 하며"));  // 줄이 바뀌는 자리
+    CHECK(d.pages.size() == 4 && d.pages[0] == 1 && d.pages[3] == 2);
+    for (const char* name : {"objstm", "rc4_40", "rc4_128", "aes128", "aes256r5", "aes256"}) {
+        CHECK(reg.read(fixture(std::string("pdf/notice_") + name + ".pdf")).paragraphs == d.paragraphs);
+    }
+    std::string reason;
+    try {
+        reg.read(fixture("pdf/notice_locked.pdf"));
+    } catch (const ReadError& e) {
+        reason = e.what();
+    }
+    CHECK(reason == "암호가 걸린 문서입니다");
+}
+
+void testPdfContent() {
+    // 이스케이프, 8진수, 자간 배열, 줄 이동
+    std::vector<std::string> p = pdfParagraphs(miniPdf(
+        "BT /F1 12 Tf 72 700 Td (Hello \\(HWP\\)) Tj 0 -30 Td [(Wo) -20 (rld) -600 (Ne\\170t)] TJ ET"));
+    CHECK(p.size() == 2 && p[0] == "Hello (HWP)" && p[1] == "World Next");
+    // 겹쳐 찍어 굵게 만든 글자는 한 번만
+    p = pdfParagraphs(miniPdf("BT /F1 12 Tf 72 700 Td (Bold) Tj ET BT /F1 12 Tf 72.3 700 Td (Bold) Tj ET"));
+    CHECK(p.size() == 1 && p[0] == "Bold");
+    // 글꼴의 Differences, WinAnsi 문자
+    p = pdfParagraphs(miniPdf("BT /F1 12 Tf 72 700 Td (AB) Tj ET").replace(
+        miniPdf("BT /F1 12 Tf 72 700 Td (AB) Tj ET").find("/Encoding/WinAnsiEncoding"), 25,
+        "/Encoding<</Differences[65/uniAC00/eacute]>>"));
+    CHECK(p.size() == 1 && p[0] == "가é");
+    p = pdfParagraphs(miniPdf("BT /F1 12 Tf 72 700 Td (A\\200) Tj ET"));
+    CHECK(p.size() == 1 && p[0] == "A€");
+    // 그림 자료를 본문으로 읽지 않음
+    p = pdfParagraphs(miniPdf("BI /W 2 /H 2 ID (junk) Tj EI BT /F1 12 Tf 72 700 Td (After) Tj ET"));
+    CHECK(p.size() == 1 && p[0] == "After");
+    // 깨진 입력
+    for (const std::string& bad : {std::string("%PDF-1.4"), std::string("not a pdf"), std::string("%PDF-1.4\n1 0 obj <<"),
+                                   std::string("%PDF-1.4 trailer<</Root 1 0 R>> 1 0 obj 1 0 R endobj")}) {
+        bool threw = false;
+        try {
+            pdfParagraphs(bad);
+        } catch (const ReadError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    CHECK(glyphNameToUtf8("eacute") == "é" && glyphNameToUtf8("uniAC00") == "가" && glyphNameToUtf8("g123").empty());
+    // 순환하는 쪽 목록
+    CHECK(pdfParagraphs(miniPdf("BT ET").replace(miniPdf("BT ET").find("[3 0 R]"), 7, "[2 0 R 3 0 R]")).empty());
+}
+
+void testPdfCMap() {
+    PdfCMap m;
+    m.parse(bytesOf("1 begincodespacerange <0000> <FFFF> endcodespacerange "
+                    "1 beginbfchar <0003> <AC00> endbfchar "
+                    "2 beginbfrange <0010> <0012> <AC01> <0020> <0021> [<D55C> <AE00>] endbfrange"));
+    std::string s;
+    CHECK(m.lookup(3, s) && s == "가");
+    CHECK(m.lookup(0x12, s) && s == "갃");
+    CHECK(m.lookup(0x21, s) && s == "글");
+    CHECK(!m.lookup(0x99, s));
+    CHECK(m.codeLength(std::string("\0\3", 2), 0) == 2);
+}
+
+// 공개 시험 벡터 (RFC 1321, RFC 6229, FIPS 180-4, FIPS 197)
+void testPdfCrypt() {
+    CHECK(hex(md5({})) == "d41d8cd98f00b204e9800998ecf8427e");
+    CHECK(hex(md5(bytesOf("abc"))) == "900150983cd24fb0d6963f7d28e17f72");
+    CHECK(hex(sha2(bytesOf("abc"), 256)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(hex(sha2(bytesOf("abc"), 384)).substr(0, 32) == "cb00753f45a35e8bb5a03d699ac65007");
+    CHECK(hex(sha2(bytesOf("abc"), 512)).substr(0, 32) == "ddaf35a193617abacc417349ae204131");
+    CHECK(hex(rc4(bytesOf("Key"), bytesOf("Plaintext"))) == "bbf316e8d940af0ad3");
+    Bytes key, plain;
+    for (int i = 0; i < 16; ++i) {
+        key.push_back(static_cast<unsigned char>(i));
+        plain.push_back(static_cast<unsigned char>(i * 17));
+    }
+    Bytes cipher = aesCbcEncrypt(key, Bytes(16, 0), plain);
+    CHECK(hex(cipher) == "69c4e0d86a7b0430d8cdb78070b4c55a");
+    CHECK(aesCbcDecrypt(key, Bytes(16, 0), cipher) == plain);
 }
 
 // ---------------- 색인과 검색 ----------------
@@ -305,11 +417,11 @@ void testBrokenIndexFile() {
 void testBuildIndex() {
     IndexReport report;
     Index idx = buildIndex(utf8ToPath(g_fixtures), report);
-    CHECK(report.scanned == 3);  // form.hwp, form.hwpx, sample.txt
-    CHECK(report.indexed == 3);
-    CHECK(report.failures.empty());
+    CHECK(report.scanned == 11);  // form.hwp, form.hwpx, sample.txt, PDF 8개
+    CHECK(report.indexed == 10);
+    CHECK(report.failures.size() == 1);  // 열기 암호가 있는 PDF
     CHECK(search(idx, parseQuery("교과목코드")).totalDocs == 2);
-    CHECK(search(idx, parseQuery("HanSeek")).totalDocs == 1);
+    CHECK(search(idx, parseQuery("HanSeek")).totalDocs == 8);  // sample.txt, PDF 7개
 }
 
 // 임시 폴더: 생성자에서 만들고 소멸자에서 삭제
@@ -504,6 +616,10 @@ int main(int argc, char** argv) {
         {"HWPX XML 해석", testHwpxXml},
         {"HWP 파일 읽기", testHwpFile},
         {"HWPX 파일 읽기", testHwpxFile},
+        {"PDF 파일 읽기", testPdfFile},
+        {"PDF 본문 해석", testPdfContent},
+        {"PDF 글자 변환표", testPdfCMap},
+        {"PDF 복호화", testPdfCrypt},
         {"지원하지 않는 파일", testUnsupported},
         {"검색어 해석", testQueryParse},
         {"검색", testSearch},
