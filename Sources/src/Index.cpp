@@ -1,6 +1,6 @@
 #include "Index.h"
 
-#include <chrono>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 
@@ -11,165 +11,410 @@ namespace hanseek {
 
 namespace {
 
+// 색인 파일 형식 (리틀 엔디언)
+//   머리부: "HSIX", 버전, 문단 수, 토큰 수, 구역 위치 7개
+//   문서 구역 | 쪽 번호 표 | 문단 위치 표 | 문단 본문 | 토큰 표(정렬) | 토큰 이름 | 문단 목록(차이값 varint)
 const char kMagic[4] = {'H', 'S', 'I', 'X'};
-const std::uint32_t kVersion = 1;
-
-// 정수와 문자열을 리틀 엔디언 바이트로 쓰고 읽는 도우미
-template <typename T>
-void writeNum(std::ofstream& out, T v) {
-    unsigned char b[sizeof(T)];
-    for (std::size_t i = 0; i < sizeof(T); ++i) b[i] = static_cast<unsigned char>((static_cast<std::uint64_t>(v) >> (8 * i)) & 0xFF);
-    out.write(reinterpret_cast<const char*>(b), sizeof(T));
-}
-
-void writeStr(std::ofstream& out, const std::string& s) {
-    writeNum<std::uint32_t>(out, static_cast<std::uint32_t>(s.size()));
-    out.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
+const std::uint32_t kVersion = 2;
+const std::size_t kHeaderSize = 4 + 4 + 4 + 4 + 8 * 7;
+const std::size_t kTokenEntrySize = 8 + 4 + 4 + 8;  // 이름 위치, 이름 길이, 문단 수, 목록 위치
 
 template <typename T>
-T readNum(std::ifstream& in) {
-    unsigned char b[sizeof(T)];
-    if (!in.read(reinterpret_cast<char*>(b), sizeof(T))) throw ReadError("색인 파일이 잘렸습니다");
+void putNum(std::string& out, T v) {
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        out += static_cast<char>((static_cast<std::uint64_t>(v) >> (8 * i)) & 0xFF);
+    }
+}
+
+void putStr(std::string& out, const std::string& s) {
+    putNum<std::uint32_t>(out, static_cast<std::uint32_t>(s.size()));
+    out += s;
+}
+
+void putVarint(std::string& out, std::uint32_t v) {
+    while (v >= 0x80) {
+        out += static_cast<char>(v | 0x80);
+        v >>= 7;
+    }
+    out += static_cast<char>(v);
+}
+
+template <typename T>
+T getNum(const unsigned char* p) {
     std::uint64_t v = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) v |= static_cast<std::uint64_t>(b[i]) << (8 * i);
+    for (std::size_t i = 0; i < sizeof(T); ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
     return static_cast<T>(v);
 }
 
-std::string readStr(std::ifstream& in) {
-    std::uint32_t n = readNum<std::uint32_t>(in);
-    if (n > (1u << 30)) throw ReadError("색인 파일이 깨졌습니다");
-    std::string s(n, '\0');
-    if (n > 0 && !in.read(&s[0], n)) throw ReadError("색인 파일이 잘렸습니다");
-    return s;
-}
+// 문서 구역 순차 읽기
+class Cursor {
+public:
+    Cursor(const unsigned char* p, std::size_t n) : p_(p), left_(n) {}
+    template <typename T>
+    T num() {
+        need(sizeof(T));
+        T v = getNum<T>(p_);
+        p_ += sizeof(T);
+        left_ -= sizeof(T);
+        return v;
+    }
+    std::string str() {
+        std::uint32_t n = num<std::uint32_t>();
+        need(n);
+        std::string s(reinterpret_cast<const char*>(p_), n);
+        p_ += n;
+        left_ -= n;
+        return s;
+    }
+
+private:
+    void need(std::size_t n) const {
+        if (n > left_) throw ReadError("색인 파일이 잘렸습니다");
+    }
+    const unsigned char* p_;
+    std::size_t left_;
+};
+
+void writeAll(std::ofstream& out, const std::string& s) { out.write(s.data(), static_cast<std::streamsize>(s.size())); }
 
 }  // namespace
 
-void Index::addDocument(const Document& doc, std::int64_t mtime, std::uint64_t size) {
+// ---------------- IndexView ----------------
+
+std::uint32_t IndexView::paragraphDoc(std::uint32_t id) const {
+    const std::vector<DocEntry>& docs = documents();
+    auto it = std::upper_bound(docs.begin(), docs.end(), id,
+                               [](std::uint32_t v, const DocEntry& d) { return v < d.firstPara; });
+    return static_cast<std::uint32_t>(it - docs.begin()) - 1;
+}
+
+double IndexView::averageLength() const {
+    const std::vector<DocEntry>& docs = documents();
+    if (docs.empty()) return 0;
+    double sum = 0;
+    for (const DocEntry& d : docs) sum += d.length;
+    return sum / static_cast<double>(docs.size());
+}
+
+// ---------------- Index ----------------
+
+bool Index::postings(const std::string& token, std::vector<std::uint32_t>& out) const {
+    auto it = postings_.find(token);
+    if (it == postings_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void Index::addDocument(const Document& doc, std::int64_t mtime, std::uint64_t size, std::uint64_t hash,
+                        std::int64_t modified) {
     DocEntry e;
     e.path = doc.path;
     e.format = doc.format;
     e.mtime = mtime;
     e.size = size;
+    e.hash = hash;
+    e.modified = modified;
     e.firstPara = static_cast<std::uint32_t>(paras_.size());
     e.paraCount = static_cast<std::uint32_t>(doc.paragraphs.size());
-    std::uint32_t docId = static_cast<std::uint32_t>(docs_.size());
-    docs_.push_back(e);
-    for (const std::string& p : doc.paragraphs) {
-        std::uint32_t paraId = static_cast<std::uint32_t>(paras_.size());
-        paras_.push_back(p);
-        paraDoc_.push_back(docId);
-        for (const std::string& t : uniqueTokens(p)) postings_[t].push_back(paraId);  // 번호가 커지는 순서로 쌓인다
+    for (std::size_t i = 0; i < doc.paragraphs.size(); ++i) {
+        std::uint32_t id = static_cast<std::uint32_t>(paras_.size());
+        paras_.push_back(doc.paragraphs[i]);
+        pages_.push_back(i < doc.pages.size() ? doc.pages[i] : 0);
+        std::vector<std::string> tokens = tokenize(doc.paragraphs[i]);
+        e.length += static_cast<std::uint32_t>(tokens.size());
+        std::sort(tokens.begin(), tokens.end());
+        tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
+        for (const std::string& t : tokens) postings_[t].push_back(id);  // 문단 번호 오름차순 유지
     }
+    docs_.push_back(std::move(e));
 }
 
-const std::vector<std::uint32_t>* Index::postings(const std::string& token) const {
-    auto it = postings_.find(token);
-    return it == postings_.end() ? nullptr : &it->second;
+void Index::append(Index&& other) {
+    std::uint32_t base = static_cast<std::uint32_t>(paras_.size());
+    for (DocEntry& d : other.docs_) {
+        d.firstPara += base;
+        docs_.push_back(std::move(d));
+    }
+    paras_.insert(paras_.end(), std::make_move_iterator(other.paras_.begin()),
+                  std::make_move_iterator(other.paras_.end()));
+    pages_.insert(pages_.end(), other.pages_.begin(), other.pages_.end());
+    failed_.insert(failed_.end(), other.failed_.begin(), other.failed_.end());
+    for (auto& kv : other.postings_) {
+        std::vector<std::uint32_t>& list = postings_[kv.first];
+        list.reserve(list.size() + kv.second.size());
+        for (std::uint32_t id : kv.second) list.push_back(id + base);
+    }
+    other = Index();
+}
+
+void Index::retain(const std::vector<bool>& keep) {
+    const std::uint32_t kGone = UINT32_MAX;
+    std::vector<std::uint32_t> remap(paras_.size(), kGone);
+    std::vector<DocEntry> docs;
+    std::vector<std::string> paras;
+    std::vector<std::uint32_t> pages;
+    for (std::size_t i = 0; i < docs_.size(); ++i) {
+        if (!keep[i]) continue;
+        DocEntry d = docs_[i];
+        std::uint32_t first = static_cast<std::uint32_t>(paras.size());
+        for (std::uint32_t k = 0; k < d.paraCount; ++k) {
+            remap[d.firstPara + k] = first + k;
+            paras.push_back(std::move(paras_[d.firstPara + k]));
+            pages.push_back(pages_[d.firstPara + k]);
+        }
+        d.firstPara = first;
+        docs.push_back(std::move(d));
+    }
+    for (auto it = postings_.begin(); it != postings_.end();) {
+        std::vector<std::uint32_t>& list = it->second;
+        std::size_t n = 0;
+        for (std::uint32_t id : list) {
+            if (remap[id] != kGone) list[n++] = remap[id];
+        }
+        list.resize(n);
+        it = list.empty() ? postings_.erase(it) : std::next(it);
+    }
+    docs_.swap(docs);
+    paras_.swap(paras);
+    pages_.swap(pages);
+}
+
+void Index::updateTimes(std::uint32_t doc, std::int64_t mtime, std::int64_t modified) {
+    docs_[doc].mtime = mtime;
+    docs_[doc].modified = modified;
 }
 
 void Index::save(const std::filesystem::path& file) const {
-    std::ofstream out(file, std::ios::binary);
-    if (!out) throw ReadError("색인 파일을 쓸 수 없습니다: " + pathToUtf8(file));
-    out.write(kMagic, 4);
-    writeNum<std::uint32_t>(out, kVersion);
-    writeNum<std::uint32_t>(out, static_cast<std::uint32_t>(docs_.size()));
+    std::string meta;
+    putNum<std::uint32_t>(meta, static_cast<std::uint32_t>(roots_.size()));
+    for (const std::string& r : roots_) putStr(meta, r);
+    putNum<std::uint32_t>(meta, static_cast<std::uint32_t>(docs_.size()));
     for (const DocEntry& e : docs_) {
-        writeStr(out, e.path);
-        writeStr(out, e.format);
-        writeNum<std::int64_t>(out, e.mtime);
-        writeNum<std::uint64_t>(out, e.size);
-        writeNum<std::uint32_t>(out, e.firstPara);
-        writeNum<std::uint32_t>(out, e.paraCount);
+        putStr(meta, e.path);
+        putStr(meta, e.format);
+        putNum<std::int64_t>(meta, e.mtime);
+        putNum<std::uint64_t>(meta, e.size);
+        putNum<std::uint32_t>(meta, e.firstPara);
+        putNum<std::uint32_t>(meta, e.paraCount);
+        putNum<std::uint64_t>(meta, e.hash);
+        putNum<std::int64_t>(meta, e.modified);
+        putNum<std::uint32_t>(meta, e.length);
     }
-    writeNum<std::uint32_t>(out, static_cast<std::uint32_t>(paras_.size()));
+    putNum<std::uint32_t>(meta, static_cast<std::uint32_t>(failed_.size()));
+    for (const FailedFile& f : failed_) {
+        putStr(meta, f.path);
+        putStr(meta, f.reason);
+        putNum<std::int64_t>(meta, f.mtime);
+        putNum<std::uint64_t>(meta, f.size);
+    }
+
+    std::string pages, offsets;
+    std::uint64_t textSize = 0;
     for (std::size_t i = 0; i < paras_.size(); ++i) {
-        writeStr(out, paras_[i]);
-        writeNum<std::uint32_t>(out, paraDoc_[i]);
+        putNum<std::uint32_t>(pages, pages_[i]);
+        putNum<std::uint64_t>(offsets, textSize);
+        textSize += paras_[i].size();
     }
-    writeNum<std::uint32_t>(out, static_cast<std::uint32_t>(postings_.size()));
-    for (const auto& kv : postings_) {
-        writeStr(out, kv.first);
-        writeNum<std::uint32_t>(out, static_cast<std::uint32_t>(kv.second.size()));
-        for (std::uint32_t id : kv.second) writeNum<std::uint32_t>(out, id);
+    putNum<std::uint64_t>(offsets, textSize);
+
+    // 이진 탐색을 위한 토큰 정렬
+    std::vector<const std::pair<const std::string, std::vector<std::uint32_t>>*> sorted;
+    sorted.reserve(postings_.size());
+    for (const auto& kv : postings_) sorted.push_back(&kv);
+    std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->first < b->first; });
+    std::string table, names, lists;
+    for (const auto* kv : sorted) {
+        putNum<std::uint64_t>(table, names.size());
+        putNum<std::uint32_t>(table, static_cast<std::uint32_t>(kv->first.size()));
+        putNum<std::uint32_t>(table, static_cast<std::uint32_t>(kv->second.size()));
+        putNum<std::uint64_t>(table, lists.size());
+        names += kv->first;
+        std::uint32_t prev = 0;
+        for (std::uint32_t id : kv->second) {
+            putVarint(lists, id - prev);
+            prev = id;
+        }
     }
-    if (!out) throw ReadError("색인 파일 저장에 실패했습니다");
+
+    std::string header(kMagic, 4);
+    putNum<std::uint32_t>(header, kVersion);
+    putNum<std::uint32_t>(header, static_cast<std::uint32_t>(paras_.size()));
+    putNum<std::uint32_t>(header, static_cast<std::uint32_t>(sorted.size()));
+    std::uint64_t pos = kHeaderSize + meta.size();
+    for (std::uint64_t len : {static_cast<std::uint64_t>(pages.size()), static_cast<std::uint64_t>(offsets.size()),
+                              textSize, static_cast<std::uint64_t>(table.size()),
+                              static_cast<std::uint64_t>(names.size()), static_cast<std::uint64_t>(lists.size())}) {
+        putNum<std::uint64_t>(header, pos);
+        pos += len;
+    }
+    putNum<std::uint64_t>(header, pos);
+
+    std::filesystem::path tmp = file;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) throw ReadError("색인 파일을 쓸 수 없습니다: " + pathToUtf8(file));
+        writeAll(out, header);
+        writeAll(out, meta);
+        writeAll(out, pages);
+        writeAll(out, offsets);
+        for (const std::string& p : paras_) writeAll(out, p);
+        writeAll(out, table);
+        writeAll(out, names);
+        writeAll(out, lists);
+        out.close();
+        if (!out) throw ReadError("색인 파일 저장에 실패했습니다");
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp);
+        throw ReadError("색인 파일을 교체하지 못했습니다: " + ec.message());
+    }
 }
 
 Index Index::load(const std::filesystem::path& file) {
-    std::ifstream in(file, std::ios::binary);
-    if (!in) throw ReadError("색인 파일이 없습니다. 먼저 index 명령으로 색인을 만드세요: " + pathToUtf8(file));
-    char magic[4];
-    if (!in.read(magic, 4) || std::memcmp(magic, kMagic, 4) != 0) throw ReadError("HanSeek 색인 파일이 아닙니다");
-    if (readNum<std::uint32_t>(in) != kVersion) throw ReadError("색인 파일 버전이 다릅니다. 다시 색인하세요");
+    MappedIndex m(file);
     Index idx;
-    std::uint32_t nDocs = readNum<std::uint32_t>(in);
-    for (std::uint32_t i = 0; i < nDocs; ++i) {
-        DocEntry e;
-        e.path = readStr(in);
-        e.format = readStr(in);
-        e.mtime = readNum<std::int64_t>(in);
-        e.size = readNum<std::uint64_t>(in);
-        e.firstPara = readNum<std::uint32_t>(in);
-        e.paraCount = readNum<std::uint32_t>(in);
-        idx.docs_.push_back(e);
+    idx.roots_ = m.roots();
+    idx.docs_ = m.documents();
+    idx.failed_ = m.failed();
+    std::uint32_t n = static_cast<std::uint32_t>(m.paragraphCount());
+    idx.paras_.reserve(n);
+    idx.pages_.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        idx.paras_.emplace_back(m.paragraph(i));
+        idx.pages_.push_back(m.paragraphPage(i));
     }
-    std::uint32_t nParas = readNum<std::uint32_t>(in);
-    idx.paras_.reserve(nParas);
-    idx.paraDoc_.reserve(nParas);
-    for (std::uint32_t i = 0; i < nParas; ++i) {
-        idx.paras_.push_back(readStr(in));
-        idx.paraDoc_.push_back(readNum<std::uint32_t>(in));
-    }
-    std::uint32_t nTokens = readNum<std::uint32_t>(in);
-    idx.postings_.reserve(nTokens);
-    for (std::uint32_t i = 0; i < nTokens; ++i) {
-        std::string t = readStr(in);
-        std::uint32_t n = readNum<std::uint32_t>(in);
-        std::vector<std::uint32_t> list(n);
-        for (std::uint32_t k = 0; k < n; ++k) list[k] = readNum<std::uint32_t>(in);
-        idx.postings_.emplace(std::move(t), std::move(list));
+    idx.postings_.reserve(m.tokenCount());
+    for (std::size_t i = 0; i < m.tokenCount(); ++i) {
+        std::vector<std::uint32_t> list;
+        std::string token = m.tokenAt(i, list);
+        idx.postings_.emplace(std::move(token), std::move(list));
     }
     return idx;
 }
 
-Index buildIndex(const std::filesystem::path& root, IndexReport& report, const ProgressFn& progress) {
-    namespace fs = std::filesystem;
-    auto start = std::chrono::steady_clock::now();
-    ReaderRegistry registry;
-    Index index;
-    std::error_code ec;
-    if (!fs::is_directory(root, ec)) throw ReadError("폴더가 아닙니다: " + pathToUtf8(root));
+// ---------------- MappedIndex ----------------
 
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-    for (; it != end; it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-        const fs::path& p = it->path();
-        std::string name = pathToUtf8(p.filename());
-        if (!name.empty() && name[0] == '.') {  // 숨김 파일과 폴더는 건너뛴다
-            if (it->is_directory(ec)) it.disable_recursion_pending();
-            continue;
-        }
-        if (!it->is_regular_file(ec) || name.rfind("~$", 0) == 0) continue;  // 임시 파일 제외
-        if (registry.find(p) == nullptr) continue;
-        ++report.scanned;
-        if (progress) progress(report.scanned, pathToUtf8(p));
-        try {
-            Document doc = registry.read(p);
-            auto mtime = fs::last_write_time(p, ec).time_since_epoch().count();
-            auto size = fs::file_size(p, ec);
-            index.addDocument(doc, static_cast<std::int64_t>(mtime), static_cast<std::uint64_t>(size));
-            ++report.indexed;
-        } catch (const std::exception& e) {
-            report.failures.emplace_back(pathToUtf8(p), e.what());
-        }
+MappedIndex::MappedIndex(const std::filesystem::path& file) {
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) {
+        throw ReadError("색인 파일이 없습니다. 먼저 index 명령으로 색인을 만드세요: " + pathToUtf8(file));
     }
-    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    return index;
+    file_ = MappedFile(file);
+    const unsigned char* h = file_.data();
+    if (file_.size() < 8 || std::memcmp(h, kMagic, 4) != 0) throw ReadError("HanSeek 색인 파일이 아닙니다");
+    if (getNum<std::uint32_t>(h + 4) != kVersion) throw ReadError("색인 파일 버전이 다릅니다. 다시 색인하세요");
+    if (file_.size() < kHeaderSize) throw ReadError("색인 파일이 잘렸습니다");
+    paraCount_ = getNum<std::uint32_t>(h + 8);
+    tokenCount_ = getNum<std::uint32_t>(h + 12);
+    std::uint64_t* fields[] = {&pagesOff_, &paraOff_, &textOff_, &tokenOff_, &nameOff_, &postOff_, &endOff_};
+    std::uint64_t prev = kHeaderSize;
+    for (int i = 0; i < 7; ++i) {
+        *fields[i] = getNum<std::uint64_t>(h + 16 + 8 * i);
+        if (*fields[i] < prev) throw ReadError("색인 파일이 깨졌습니다");
+        prev = *fields[i];
+    }
+    if (endOff_ != file_.size() || paraOff_ - pagesOff_ != 4ull * paraCount_ ||
+        textOff_ - paraOff_ != 8ull * (paraCount_ + 1) || nameOff_ - tokenOff_ != kTokenEntrySize * tokenCount_) {
+        throw ReadError("색인 파일이 깨졌습니다");
+    }
+
+    Cursor c(h + kHeaderSize, static_cast<std::size_t>(pagesOff_ - kHeaderSize));
+    std::uint32_t nRoots = c.num<std::uint32_t>();
+    for (std::uint32_t i = 0; i < nRoots; ++i) roots_.push_back(c.str());
+    std::uint32_t nDocs = c.num<std::uint32_t>();
+    std::uint64_t expected = 0;
+    for (std::uint32_t i = 0; i < nDocs; ++i) {
+        DocEntry e;
+        e.path = c.str();
+        e.format = c.str();
+        e.mtime = c.num<std::int64_t>();
+        e.size = c.num<std::uint64_t>();
+        e.firstPara = c.num<std::uint32_t>();
+        e.paraCount = c.num<std::uint32_t>();
+        e.hash = c.num<std::uint64_t>();
+        e.modified = c.num<std::int64_t>();
+        e.length = c.num<std::uint32_t>();
+        if (e.firstPara != expected) throw ReadError("색인 파일이 깨졌습니다");
+        expected += e.paraCount;
+        docs_.push_back(std::move(e));
+    }
+    if (expected != paraCount_) throw ReadError("색인 파일이 깨졌습니다");
+    std::uint32_t nFailed = c.num<std::uint32_t>();
+    for (std::uint32_t i = 0; i < nFailed; ++i) {
+        FailedFile f;
+        f.path = c.str();
+        f.reason = c.str();
+        f.mtime = c.num<std::int64_t>();
+        f.size = c.num<std::uint64_t>();
+        failed_.push_back(std::move(f));
+    }
+}
+
+const unsigned char* MappedIndex::at(std::uint64_t offset, std::uint64_t length) const {
+    if (offset > file_.size() || length > file_.size() - offset) throw ReadError("색인 파일이 깨졌습니다");
+    return file_.data() + offset;
+}
+
+std::string_view MappedIndex::paragraph(std::uint32_t id) const {
+    const unsigned char* p = at(paraOff_ + 8ull * id, 16);
+    std::uint64_t from = getNum<std::uint64_t>(p), to = getNum<std::uint64_t>(p + 8);
+    if (to < from || to > tokenOff_ - textOff_) throw ReadError("색인 파일이 깨졌습니다");
+    return std::string_view(reinterpret_cast<const char*>(at(textOff_ + from, to - from)),
+                            static_cast<std::size_t>(to - from));
+}
+
+std::uint32_t MappedIndex::paragraphPage(std::uint32_t id) const {
+    return getNum<std::uint32_t>(at(pagesOff_ + 4ull * id, 4));
+}
+
+std::string_view MappedIndex::tokenName(std::size_t i) const {
+    const unsigned char* e = at(tokenOff_ + kTokenEntrySize * i, kTokenEntrySize);
+    std::uint64_t off = getNum<std::uint64_t>(e);
+    std::uint32_t len = getNum<std::uint32_t>(e + 8);
+    return std::string_view(reinterpret_cast<const char*>(at(nameOff_ + off, len)), len);
+}
+
+void MappedIndex::decodePostings(std::size_t i, std::vector<std::uint32_t>& out) const {
+    const unsigned char* e = at(tokenOff_ + kTokenEntrySize * i, kTokenEntrySize);
+    std::uint32_t count = getNum<std::uint32_t>(e + 12);
+    const unsigned char* p = at(postOff_ + getNum<std::uint64_t>(e + 16), 0);
+    const unsigned char* end = file_.data() + file_.size();
+    if (count > static_cast<std::size_t>(end - p)) throw ReadError("색인 파일이 깨졌습니다");
+    out.clear();
+    out.reserve(count);
+    std::uint32_t value = 0;
+    for (std::uint32_t k = 0; k < count; ++k) {
+        std::uint32_t delta = 0;
+        for (int shift = 0;; shift += 7) {
+            if (p == end || shift > 28) throw ReadError("색인 파일이 깨졌습니다");
+            unsigned char b = *p++;
+            delta |= static_cast<std::uint32_t>(b & 0x7F) << shift;
+            if (!(b & 0x80)) break;
+        }
+        value += delta;
+        if (value >= paraCount_) throw ReadError("색인 파일이 깨졌습니다");
+        out.push_back(value);
+    }
+}
+
+std::string MappedIndex::tokenAt(std::size_t i, std::vector<std::uint32_t>& out) const {
+    decodePostings(i, out);
+    return std::string(tokenName(i));
+}
+
+bool MappedIndex::postings(const std::string& token, std::vector<std::uint32_t>& out) const {
+    std::size_t lo = 0, hi = tokenCount_;
+    while (lo < hi) {
+        std::size_t mid = lo + (hi - lo) / 2;
+        if (tokenName(mid) < token) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == tokenCount_ || tokenName(lo) != token) return false;
+    decodePostings(lo, out);
+    return true;
 }
 
 }  // namespace hanseek

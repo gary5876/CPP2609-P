@@ -113,8 +113,7 @@ void HwpxReader::parseSectionXml(const std::string& xml, Document& doc) {
     addParagraph(doc, current);
 }
 
-Document HwpxReader::read(const std::filesystem::path& file) const {
-    std::vector<unsigned char> bytes = readAllBytes(file);
+Document HwpxReader::parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const {
     mz_zip_archive zip;
     std::memset(&zip, 0, sizeof(zip));
     if (!mz_zip_reader_init_mem(&zip, bytes.data(), bytes.size(), 0)) {

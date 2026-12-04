@@ -14,7 +14,7 @@ class HwpReader : public DocumentReader {
 public:
     std::string format() const override { return "hwp"; }
     bool supports(const std::string& extension) const override { return extension == "hwp"; }
-    Document read(const std::filesystem::path& file) const override;
+    Document parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const override;
 
     // 섹션 스트림(압축을 푼 레코드 묶음)에서 문단 글자를 꺼낸다. 테스트에서도 쓴다.
     static void parseSection(const std::vector<unsigned char>& records, Document& doc);
@@ -27,7 +27,7 @@ class HwpxReader : public DocumentReader {
 public:
     std::string format() const override { return "hwpx"; }
     bool supports(const std::string& extension) const override { return extension == "hwpx"; }
-    Document read(const std::filesystem::path& file) const override;
+    Document parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const override;
 
     // 섹션 XML 하나에서 문단 글자를 꺼낸다. 테스트에서도 쓴다.
     static void parseSectionXml(const std::string& xml, Document& doc);
@@ -40,7 +40,7 @@ public:
     bool supports(const std::string& extension) const override {
         return extension == "txt" || extension == "md";
     }
-    Document read(const std::filesystem::path& file) const override;
+    Document parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const override;
 };
 
 // XML 문자 참조(&lt; &#44032; 등)를 글자로 바꾼다.

@@ -12,6 +12,7 @@
 
 #include "Document.h"
 #include "Index.h"
+#include "Indexer.h"
 #include "Searcher.h"
 #include "Utf.h"
 
@@ -118,7 +119,7 @@ int cmdSearch(const Options& opt) {
     std::string text;
     for (const std::string& a : opt.args) text += (text.empty() ? "" : " ") + a;
     Query query = parseQuery(text);
-    Index index = Index::load(utf8ToPath(opt.db));
+    MappedIndex index(utf8ToPath(opt.db));
     SearchResult result = search(index, query, opt.limit);
 
     bool color = useColor();
@@ -154,7 +155,7 @@ int cmdExtract(const Options& opt) {
 }
 
 int cmdStats(const Options& opt) {
-    Index index = Index::load(utf8ToPath(opt.db));
+    MappedIndex index(utf8ToPath(opt.db));
     std::size_t hwp = 0, hwpx = 0, txt = 0;
     for (const DocEntry& d : index.documents()) {
         if (d.format == "hwp") ++hwp;

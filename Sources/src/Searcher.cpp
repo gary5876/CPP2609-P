@@ -21,7 +21,7 @@ std::vector<std::uint32_t> intersect(const std::vector<std::uint32_t>& a, const 
 }
 
 // 검색어 하나(단어 또는 구문)가 실제로 들어 있는 문단 번호 목록
-std::vector<std::uint32_t> matchTerm(const Index& index, const std::string& term) {
+std::vector<std::uint32_t> matchTerm(const IndexView& index, const std::string& term) {
     std::string needle = toLowerAscii(term);
     std::vector<std::string> tokens = uniqueTokens(term);
 
@@ -29,14 +29,14 @@ std::vector<std::uint32_t> matchTerm(const Index& index, const std::string& term
     std::vector<std::uint32_t> candidates;
     bool restricted = false;
     for (const std::string& t : tokens) {
-        const std::vector<std::uint32_t>* list = index.postings(t);
-        if (list == nullptr) {
+        std::vector<std::uint32_t> list;
+        if (!index.postings(t, list)) {
             // 한 글자 한글은 긴 구간 안에서는 bigram으로만 색인되어 있어 목록이 없을 수 있다.
             std::u32string u = utf8ToU32(t);
             if (u.size() == 1 && isCjk(u[0])) continue;
             return {};  // 색인에 없는 토큰이면 결과가 없다
         }
-        candidates = restricted ? intersect(candidates, *list) : *list;
+        candidates = restricted ? intersect(candidates, list) : list;
         restricted = true;
         if (candidates.empty()) return {};
     }
@@ -48,7 +48,7 @@ std::vector<std::uint32_t> matchTerm(const Index& index, const std::string& term
     // 2) bigram은 순서를 보장하지 않으므로 실제 문자열이 들어 있는지 확인한다.
     std::vector<std::uint32_t> out;
     for (std::uint32_t id : candidates) {
-        if (toLowerAscii(index.paragraph(id)).find(needle) != std::string::npos) out.push_back(id);
+        if (toLowerAscii(std::string(index.paragraph(id))).find(needle) != std::string::npos) out.push_back(id);
     }
     return out;
 }
@@ -84,7 +84,7 @@ Query parseQuery(const std::string& text) {
     return q;
 }
 
-SearchResult search(const Index& index, const Query& query, std::size_t limit) {
+SearchResult search(const IndexView& index, const Query& query, std::size_t limit) {
     auto start = std::chrono::steady_clock::now();
     SearchResult result;
     if (query.terms.empty()) return result;
@@ -129,9 +129,9 @@ SearchResult search(const Index& index, const Query& query, std::size_t limit) {
     return result;
 }
 
-std::string makeSnippet(const std::string& paragraph, const std::vector<std::string>& terms,
+std::string makeSnippet(std::string_view paragraph, const std::vector<std::string>& terms,
                         const std::string& markOpen, const std::string& markClose, std::size_t radius) {
-    std::u32string text = utf8ToU32(paragraph);
+    std::u32string text = utf8ToU32(std::string(paragraph));
     std::u32string lowered = text;
     for (char32_t& c : lowered) {
         if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';

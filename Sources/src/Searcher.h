@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Index.h"
@@ -32,10 +33,10 @@ struct SearchResult {
     double milliseconds = 0;
 };
 
-SearchResult search(const Index& index, const Query& query, std::size_t limit = 20);
+SearchResult search(const IndexView& index, const Query& query, std::size_t limit = 20);
 
 // 문단에서 검색어 주변만 잘라 보여 준다. 검색어 앞뒤에 mark 문자열을 붙인다.
-std::string makeSnippet(const std::string& paragraph, const std::vector<std::string>& terms,
+std::string makeSnippet(std::string_view paragraph, const std::vector<std::string>& terms,
                         const std::string& markOpen, const std::string& markClose, std::size_t radius = 30);
 
 }  // namespace hanseek

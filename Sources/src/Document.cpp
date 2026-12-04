@@ -1,7 +1,6 @@
 #include "Document.h"
 
 #include <fstream>
-#include <iterator>
 #include <sstream>
 
 #include "Readers.h"
@@ -12,7 +11,15 @@ namespace hanseek {
 std::vector<unsigned char> readAllBytes(const std::filesystem::path& file) {
     std::ifstream in(file, std::ios::binary);
     if (!in) throw ReadError("파일을 열 수 없습니다: " + pathToUtf8(file));
-    return std::vector<unsigned char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    in.seekg(0, std::ios::end);
+    std::streamoff size = in.tellg();
+    if (size < 0) throw ReadError("파일을 읽을 수 없습니다: " + pathToUtf8(file));
+    in.seekg(0);
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(size));
+    if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
+        throw ReadError("파일을 끝까지 읽지 못했습니다: " + pathToUtf8(file));
+    }
+    return bytes;
 }
 
 void addParagraph(Document& doc, std::string text) {
@@ -25,8 +32,9 @@ void addParagraph(Document& doc, std::string text) {
     doc.paragraphs.push_back(text.substr(start));
 }
 
-Document TextReader::read(const std::filesystem::path& file) const {
-    std::vector<unsigned char> bytes = readAllBytes(file);
+Document DocumentReader::read(const std::filesystem::path& file) const { return parse(file, readAllBytes(file)); }
+
+Document TextReader::parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const {
     std::string text(bytes.begin(), bytes.end());
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);  // UTF-8 BOM
     Document doc;

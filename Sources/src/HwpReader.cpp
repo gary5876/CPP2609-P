@@ -85,8 +85,8 @@ void HwpReader::parseSection(const std::vector<unsigned char>& records, Document
     }
 }
 
-Document HwpReader::read(const std::filesystem::path& file) const {
-    CfbReader cfb(readAllBytes(file));
+Document HwpReader::parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const {
+    CfbReader cfb(std::move(bytes));
     if (!cfb.hasStream("FileHeader")) throw ReadError("HWP: FileHeader가 없습니다");
     std::vector<unsigned char> header = cfb.readStream("FileHeader");
     if (header.size() < 40 || std::memcmp(header.data(), "HWP Document File", 17) != 0) {

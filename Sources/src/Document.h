@@ -1,6 +1,7 @@
 // 문서 한 개의 본문과, 형식별 읽기 클래스가 따르는 공통 인터페이스
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -14,6 +15,7 @@ struct Document {
     std::string path;                     // 파일 경로 (UTF-8)
     std::string format;                   // "hwp", "hwpx", "txt"
     std::vector<std::string> paragraphs;  // 문단별 본문 (UTF-8, 빈 문단 제외)
+    std::vector<std::uint32_t> pages;     // 문단별 쪽 번호 (PDF만, 나머지는 빈 목록)
 };
 
 // 문서를 읽지 못했을 때 (암호 문서, 깨진 파일 등) 던지는 예외
@@ -29,7 +31,9 @@ public:
     virtual std::string format() const = 0;
     // 확장자(소문자, 점 제외)를 보고 읽을 수 있는지 답한다.
     virtual bool supports(const std::string& extension) const = 0;
-    virtual Document read(const std::filesystem::path& file) const = 0;
+    // 읽어 둔 바이트에서 본문 추출
+    virtual Document parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const = 0;
+    Document read(const std::filesystem::path& file) const;
 };
 
 // 등록된 읽기 클래스 중 확장자에 맞는 것을 골라 준다.
