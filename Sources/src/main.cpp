@@ -1,12 +1,14 @@
 // HanSeek CLI
-//   hanseek index <폴더> [--db 파일]
+//   hanseek index [폴더...] [--full] [--threads N] [--db 파일]
 //   hanseek search <검색어> [--db 파일] [--limit N]
 //   hanseek extract <파일>
 //   hanseek stats [--db 파일]
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,12 +38,16 @@ struct Options {
     std::vector<std::string> args;
     std::string db = kDefaultDb;
     std::size_t limit = 10;
+    unsigned threads = 0;  // 0이면 CPU 코어 수
+    bool full = false;     // 기존 색인을 버리고 새로 색인
 };
 
 void printUsage() {
     std::cout << "HanSeek: 한컴오피스 없이 HWP, HWPX 본문을 찾는 로컬 검색 엔진\n\n"
               << "사용법:\n"
-              << "  hanseek index <폴더> [--db 파일]       폴더 안의 HWP, HWPX, TXT 문서를 색인\n"
+              << "  hanseek index [폴더...] [--full] [--threads N] [--db 파일]\n"
+              << "                                         폴더 안의 HWP, HWPX, TXT 문서를 색인\n"
+              << "                                         다시 실행하면 바뀐 파일만 갱신 (폴더 생략 가능)\n"
               << "  hanseek search <검색어> [--db 파일] [--limit N]\n"
               << "                                         색인에서 검색 (기본 10개)\n"
               << "  hanseek extract <파일>                 문서 한 개의 본문을 출력\n"
@@ -53,6 +59,21 @@ void printUsage() {
               << "색인 파일 기본값: " << kDefaultDb << " (현재 폴더)\n";
 }
 
+// 숫자만으로 된 문자열 해석
+template <typename T>
+bool parseNumber(const std::string& s, T& out) {
+    if (s.empty() || s.size() > 9 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+    out = static_cast<T>(std::stoul(s));
+    return true;
+}
+
+// 현재 폴더 안의 파일은 상대 경로로 표시
+std::string displayPath(const std::string& path) {
+    static const std::string cwd = canonicalUtf8(std::filesystem::current_path());
+    if (!isInside(path, cwd) || path.size() <= cwd.size() + 1) return path;
+    return path.substr(cwd.back() == '/' || cwd.back() == '\\' ? cwd.size() : cwd.size() + 1);
+}
+
 bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
     if (argv.empty()) return false;
     opt.command = argv[0];
@@ -60,17 +81,30 @@ bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
         if (argv[i] == "--db" && i + 1 < argv.size()) {
             opt.db = argv[++i];
         } else if (argv[i] == "--limit" && i + 1 < argv.size()) {
-            try {
-                opt.limit = static_cast<std::size_t>(std::stoul(argv[++i]));
-            } catch (...) {
+            if (!parseNumber(argv[++i], opt.limit)) {
                 std::cerr << "--limit 뒤에는 숫자를 적으세요\n";
                 return false;
             }
+        } else if (argv[i] == "--threads" && i + 1 < argv.size()) {
+            if (!parseNumber(argv[++i], opt.threads) || opt.threads > 256) {
+                std::cerr << "--threads 뒤에는 0부터 256 사이 숫자를 적으세요\n";
+                return false;
+            }
+        } else if (argv[i] == "--full") {
+            opt.full = true;
         } else {
             opt.args.push_back(argv[i]);
         }
     }
     return true;
+}
+
+bool isTerminal(FILE* stream) {
+#ifdef _WIN32
+    return _isatty(_fileno(stream)) != 0;
+#else
+    return isatty(fileno(stream)) != 0;
+#endif
 }
 
 // 터미널이면 색으로 강조하고, 파일로 보낼 때는 [ ]로 강조한다.
@@ -79,34 +113,75 @@ bool useColor() {
     const char* env = std::getenv("HANSEEK_COLOR");
     bool forced = env != nullptr && std::string(env) == "always";
 #ifdef _WIN32
-    if (!forced && !_isatty(_fileno(stdout))) return false;
+    if (!forced && !isTerminal(stdout)) return false;
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (!GetConsoleMode(h, &mode)) return false;
     return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || forced;
 #else
-    return forced || isatty(fileno(stdout)) != 0;
+    return forced || isTerminal(stdout);
 #endif
 }
 
 int cmdIndex(const Options& opt) {
-    if (opt.args.empty()) {
+    std::filesystem::path db = utf8ToPath(opt.db);
+    std::error_code ec;
+    std::unique_ptr<MappedIndex> previous;
+    if (!opt.full && std::filesystem::exists(db, ec)) {
+        try {
+            previous = std::make_unique<MappedIndex>(db);
+        } catch (const ReadError& e) {
+            if (opt.args.empty()) throw;
+            std::cout << e.what() << ". 새로 색인합니다\n";
+        }
+    }
+    std::vector<std::filesystem::path> roots;
+    for (const std::string& a : opt.args) {
+        if (!std::filesystem::is_directory(utf8ToPath(a), ec)) throw ReadError("폴더가 아닙니다: " + a);
+        roots.push_back(utf8ToPath(a));
+    }
+    if (roots.empty() && previous) {  // 폴더 생략: 기존 폴더 전체 갱신
+        for (const std::string& r : previous->roots()) roots.push_back(utf8ToPath(r));
+    }
+    if (roots.empty()) {
         std::cerr << "색인할 폴더를 적으세요. 예: hanseek index ~/Documents\n";
         return 2;
     }
+
+    auto start = std::chrono::steady_clock::now();
+    IndexOptions options;
+    options.threads = opt.threads;
     IndexReport report;
-    Index index = buildIndex(utf8ToPath(opt.args[0]), report, [](std::size_t done, const std::string&) {
-        if (done % 50 == 0) std::cerr << "\r읽은 문서: " << done << std::flush;
-    });
-    std::cerr << "\r";
-    index.save(utf8ToPath(opt.db));
-    std::cout << "색인 완료: 문서 " << report.indexed << "개 / 대상 " << report.scanned << "개, 문단 "
-              << index.paragraphCount() << "개, 토큰 " << index.tokenCount() << "종류, " << std::fixed
-              << std::setprecision(1) << report.seconds * 1000 << " ms\n";
-    std::cout << "색인 파일: " << opt.db << "\n";
+    UpdatePlan plan = previous ? planUpdate(previous->documents(), previous->failed(), previous->roots(), roots, report)
+                               : planUpdate({}, {}, {}, roots, report);
+    std::size_t paragraphs = previous ? previous->paragraphCount() : 0;
+    std::size_t tokens = previous ? previous->tokenCount() : 0;
+    if (plan.changed) {  // 바뀐 것이 있을 때만 기존 색인 전체를 읽음
+        Index index;
+        if (previous) index = Index::load(db);
+        previous.reset();  // Windows에서 파일 교체가 가능하도록 매핑 해제
+        bool tty = isTerminal(stderr);
+        index = applyUpdate(std::move(index), std::move(plan), report, options,
+                            [&](std::size_t done, std::size_t total) {
+                                if (tty) std::cerr << "\r읽은 문서: " << done << " / " << total << std::flush;
+                            });
+        if (tty) std::cerr << "\r                                        \r";
+        index.save(db);
+        paragraphs = index.paragraphCount();
+        tokens = index.tokenCount();
+    }
+    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "색인 완료: 문서 " << report.indexed << "개 (신규 " << report.added << ", 변경 " << report.updated
+              << ", 재사용 " << report.unchanged << ", 삭제 " << report.removed << "), 문단 " << paragraphs
+              << "개, 토큰 " << tokens << "종류\n"
+              << "걸린 시간: " << std::fixed << std::setprecision(1) << report.seconds * 1000 << " ms";
+    if (report.changed) std::cout << " (저장 포함, 스레드 " << report.threads << "개)";
+    std::cout << "\n"
+              << "색인 파일: " << opt.db << (report.changed ? "" : " (바뀐 파일 없음)") << "\n";
+    for (const std::string& r : report.missingRoots) std::cout << "폴더를 열 수 없어 기존 색인 유지: " << r << "\n";
     if (!report.failures.empty()) {
         std::cout << "읽지 못한 문서 " << report.failures.size() << "개:\n";
-        for (const auto& f : report.failures) std::cout << "  " << f.first << " (" << f.second << ")\n";
+        for (const auto& f : report.failures) std::cout << "  " << displayPath(f.first) << " (" << f.second << ")\n";
     }
     return 0;
 }
@@ -129,7 +204,7 @@ int cmdSearch(const Options& opt) {
     int rank = 0;
     for (const SearchHit& hit : result.hits) {
         const DocEntry& d = index.documents()[hit.doc];
-        std::cout << "\n" << ++rank << ". " << d.path << "  (일치 문단 " << hit.paragraphs.size() << "개)\n";
+        std::cout << "\n" << ++rank << ". " << displayPath(d.path) << "  (일치 문단 " << hit.paragraphs.size() << "개)\n";
         std::size_t shown = 0;
         for (std::uint32_t p : hit.paragraphs) {
             std::cout << "   - " << makeSnippet(index.paragraph(p), query.terms, open, close) << "\n";

@@ -1,5 +1,6 @@
 // HanSeek 단위 테스트
 // 사용법: hanseek_tests <fixtures 폴더>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -294,6 +295,123 @@ void testBuildIndex() {
     CHECK(search(idx, parseQuery("HanSeek")).totalDocs == 1);
 }
 
+// 임시 폴더: 생성자에서 만들고 소멸자에서 삭제
+class TempDir {
+public:
+    explicit TempDir(const std::string& name) : path_(std::filesystem::temp_directory_path() / utf8ToPath(name)) {
+        std::filesystem::remove_all(path_);
+        std::filesystem::create_directories(path_);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    const std::filesystem::path& path() const { return path_; }
+    std::filesystem::path write(const std::string& name, const std::string& text) const {
+        std::filesystem::path p = path_ / utf8ToPath(name);
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream(p, std::ios::binary | std::ios::trunc) << text;
+        return p;
+    }
+
+private:
+    std::filesystem::path path_;
+};
+
+std::string fileBytes(const std::filesystem::path& p) {
+    std::vector<unsigned char> b = readAllBytes(p);
+    return std::string(b.begin(), b.end());
+}
+
+// 스레드 수와 무관하게 색인 파일이 바이트까지 동일
+void testThreads() {
+    TempDir dir("hanseek_test_threads");
+    for (int i = 0; i < 200; ++i) {
+        dir.write("문서" + std::to_string(i) + ".txt", "공통 본문 " + std::to_string(i) + "\n예산 집행 내역\n");
+    }
+    std::string first;
+    for (unsigned threads : {1u, 2u, 4u, 8u}) {
+        IndexOptions options;
+        options.threads = threads;
+        IndexReport report;
+        Index idx = buildIndex(dir.path(), report, options);
+        CHECK(report.indexed == 200 && report.threads == threads);
+        std::filesystem::path out = std::filesystem::temp_directory_path() / "hanseek_threads.idx";
+        idx.save(out);
+        std::string bytes = fileBytes(out);
+        if (first.empty()) first = bytes;
+        CHECK(bytes == first);
+        std::filesystem::remove(out);
+    }
+}
+
+void testIncremental() {
+    TempDir dir("hanseek_test_incremental");
+    dir.write("가.txt", "예산 계획");
+    std::filesystem::path b = dir.write("나.txt", "회의록");
+    std::filesystem::path c = dir.write("하위/다.txt", "장학금");
+    dir.write("깨짐.hwp", "HWP 아님");
+    IndexReport r1;
+    Index idx = updateIndex(Index(), {dir.path()}, r1);
+    CHECK(r1.added == 3 && r1.changed && r1.failures.size() == 1);
+
+    // 변경 없음: 실패 파일도 재시도 안 함
+    IndexReport r2;
+    idx = updateIndex(std::move(idx), {dir.path()}, r2);
+    CHECK(!r2.changed && r2.unchanged == 3 && r2.failures.size() == 1);
+
+    // 수정 시각만 변경: 해시가 같으므로 재사용
+    std::filesystem::last_write_time(b, std::filesystem::last_write_time(b) + std::chrono::hours(1));
+    IndexReport r3;
+    idx = updateIndex(std::move(idx), {dir.path()}, r3);
+    CHECK(r3.changed && r3.unchanged == 3 && r3.updated == 0);
+    IndexReport r3b;
+    idx = updateIndex(std::move(idx), {dir.path()}, r3b);
+    CHECK(!r3b.changed);
+
+    // 변경, 삭제, 신규
+    dir.write("나.txt", "감사 보고서 전문");
+    std::filesystem::remove(c);
+    dir.write("라.txt", "신규 예산");
+    IndexReport r4;
+    idx = updateIndex(std::move(idx), {dir.path()}, r4);
+    CHECK(r4.added == 1 && r4.updated == 1 && r4.removed == 1 && r4.unchanged == 1 && r4.indexed == 3);
+    CHECK(search(idx, parseQuery("회의록")).hits.empty());
+    CHECK(search(idx, parseQuery("장학금")).hits.empty());
+    CHECK(search(idx, parseQuery("감사")).hits.size() == 1);
+    CHECK(search(idx, parseQuery("예산")).hits.size() == 2);
+
+    // 갱신한 색인과 새로 만든 색인의 검색 결과 동일
+    IndexReport r5;
+    Index clean = buildIndex(dir.path(), r5);
+    CHECK(clean.tokenCount() == idx.tokenCount() && clean.paragraphCount() == idx.paragraphCount());
+    for (const char* q : {"예산", "감사", "보고서", "신규"}) {
+        CHECK(paths(clean, search(clean, parseQuery(q))) == paths(idx, search(idx, parseQuery(q))));
+    }
+
+    // 다른 폴더 추가 시 기존 폴더 유지, 사라진 폴더는 색인 유지
+    TempDir other("hanseek_test_incremental2");
+    other.write("마.txt", "예산 외부");
+    IndexReport r6;
+    idx = updateIndex(std::move(idx), {other.path()}, r6);
+    CHECK(r6.added == 1 && r6.removed == 0 && idx.roots().size() == 2);
+    CHECK(search(idx, parseQuery("예산")).hits.size() == 3);
+    std::filesystem::remove_all(other.path());
+    IndexReport r7;
+    idx = updateIndex(std::move(idx), {dir.path(), other.path()}, r7);
+    CHECK(r7.missingRoots.size() == 1 && r7.removed == 0);
+    CHECK(search(idx, parseQuery("외부")).hits.size() == 1);
+}
+
+void testPaths() {
+    CHECK(isInside("/a/b/c.txt", "/a/b"));
+    CHECK(!isInside("/a/bc/c.txt", "/a/b"));  // 이름 앞부분만 같은 폴더
+    CHECK(isInside("/a.txt", "/"));
+    CHECK(isInside("C:\\문서\\a.hwp", "C:\\문서"));
+    CHECK(contentHash({}) == 14695981039346656037ull);
+    CHECK(contentHash({'a'}) == 0xaf63dc4c8601ec8cull);  // FNV-1a 공개 예시값
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -312,6 +430,9 @@ int main(int argc, char** argv) {
         {"색인 저장과 불러오기", testSaveLoad},
         {"깨진 색인 파일", testBrokenIndexFile},
         {"폴더 색인", testBuildIndex},
+        {"경로와 해시", testPaths},
+        {"멀티스레드 색인", testThreads},
+        {"증분 색인", testIncremental},
     };
     int passedTests = 0;
     for (auto& t : tests) {

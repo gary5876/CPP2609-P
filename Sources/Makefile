@@ -2,7 +2,8 @@
 CXX ?= c++
 CC ?= cc
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
-CPPFLAGS += -Isrc -Ithird_party/miniz
+LDFLAGS += -pthread
+CPPFLAGS += -pthread -Isrc -Ithird_party/miniz
 BUILD = build
 
 LIB_SRC = $(filter-out src/main.cpp,$(wildcard src/*.cpp))
@@ -17,10 +18,10 @@ $(BUILD)/miniz.o: third_party/miniz/miniz.c | $(BUILD)
 	$(CC) -O2 -c $< -o $@
 
 bin/hanseek: $(LIB_OBJ) $(BUILD)/main.o | bin
-	$(CXX) $^ -o $@
+	$(CXX) $^ $(LDFLAGS) -o $@
 
 bin/hanseek_tests: $(LIB_OBJ) tests/test_main.cpp | bin
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_main.cpp $(LIB_OBJ) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_main.cpp $(LIB_OBJ) $(LDFLAGS) -o $@
 
 test: bin/hanseek_tests
 	./bin/hanseek_tests tests/fixtures

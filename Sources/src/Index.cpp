@@ -139,6 +139,7 @@ void Index::append(Index&& other) {
                   std::make_move_iterator(other.paras_.end()));
     pages_.insert(pages_.end(), other.pages_.begin(), other.pages_.end());
     failed_.insert(failed_.end(), other.failed_.begin(), other.failed_.end());
+    if (postings_.empty()) postings_.swap(other.postings_);  // 빈 색인이면 통째로 이동 (base는 0)
     for (auto& kv : other.postings_) {
         std::vector<std::uint32_t>& list = postings_[kv.first];
         list.reserve(list.size() + kv.second.size());
