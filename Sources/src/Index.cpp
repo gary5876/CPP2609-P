@@ -1,6 +1,8 @@
 #include "Index.h"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstring>
 #include <fstream>
 
@@ -21,9 +23,9 @@ const std::size_t kTokenEntrySize = 8 + 4 + 4 + 8;  // 이름 위치, 이름 길
 
 template <typename T>
 void putNum(std::string& out, T v) {
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        out += static_cast<char>((static_cast<std::uint64_t>(v) >> (8 * i)) & 0xFF);
-    }
+    char buf[sizeof(T)];
+    for (std::size_t i = 0; i < sizeof(T); ++i) buf[i] = static_cast<char>((static_cast<std::uint64_t>(v) >> (8 * i)) & 0xFF);
+    out.append(buf, sizeof(T));
 }
 
 void putStr(std::string& out, const std::string& s) {
@@ -32,11 +34,14 @@ void putStr(std::string& out, const std::string& s) {
 }
 
 void putVarint(std::string& out, std::uint32_t v) {
+    char buf[5];
+    std::size_t n = 0;
     while (v >= 0x80) {
-        out += static_cast<char>(v | 0x80);
+        buf[n++] = static_cast<char>(v | 0x80);
         v >>= 7;
     }
-    out += static_cast<char>(v);
+    buf[n++] = static_cast<char>(v);
+    out.append(buf, n);
 }
 
 template <typename T>
@@ -98,9 +103,22 @@ double IndexView::averageLength() const {
 
 // ---------------- Index ----------------
 
+std::size_t Index::shardOf(const std::string& token) {
+    std::uint32_t h = 2166136261u;  // FNV-1a 32비트 (플랫폼 무관)
+    for (unsigned char c : token) h = (h ^ c) * 16777619u;
+    return h % kShards;
+}
+
+std::size_t Index::tokenCount() const {
+    std::size_t n = 0;
+    for (const Postings& p : shards_) n += p.size();
+    return n;
+}
+
 bool Index::postings(const std::string& token, std::vector<std::uint32_t>& out) const {
-    auto it = postings_.find(token);
-    if (it == postings_.end()) return false;
+    const Postings& shard = shards_[shardOf(token)];
+    auto it = shard.find(token);
+    if (it == shard.end()) return false;
     out = it->second;
     return true;
 }
@@ -124,7 +142,7 @@ void Index::addDocument(const Document& doc, std::int64_t mtime, std::uint64_t s
         e.length += static_cast<std::uint32_t>(tokens.size());
         std::sort(tokens.begin(), tokens.end());
         tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
-        for (const std::string& t : tokens) postings_[t].push_back(id);  // 문단 번호 오름차순 유지
+        for (const std::string& t : tokens) shards_[shardOf(t)][t].push_back(id);  // 문단 번호 오름차순 유지
     }
     docs_.push_back(std::move(e));
 }
@@ -139,13 +157,64 @@ void Index::append(Index&& other) {
                   std::make_move_iterator(other.paras_.end()));
     pages_.insert(pages_.end(), other.pages_.begin(), other.pages_.end());
     failed_.insert(failed_.end(), other.failed_.begin(), other.failed_.end());
-    if (postings_.empty()) postings_.swap(other.postings_);  // 빈 색인이면 통째로 이동 (base는 0)
-    for (auto& kv : other.postings_) {
-        std::vector<std::uint32_t>& list = postings_[kv.first];
-        list.reserve(list.size() + kv.second.size());
-        for (std::uint32_t id : kv.second) list.push_back(id + base);
+    for (std::size_t s = 0; s < kShards; ++s) {
+        Postings& mine = shards_[s];
+        if (mine.empty()) {  // 빈 구획이면 통째로 이동 (base는 0일 때만 그대로)
+            mine.swap(other.shards_[s]);
+            if (base != 0) {
+                for (auto& kv : mine) {
+                    for (std::uint32_t& id : kv.second) id += base;
+                }
+            }
+            continue;
+        }
+        for (auto& kv : other.shards_[s]) {
+            std::vector<std::uint32_t>& list = mine[kv.first];
+            list.reserve(list.size() + kv.second.size());
+            for (std::uint32_t id : kv.second) list.push_back(id + base);
+        }
     }
     other = Index();
+}
+
+Index Index::merge(std::vector<Index>& parts, unsigned threads) {
+    Index out;
+    std::vector<std::uint32_t> bases;
+    for (Index& p : parts) {
+        std::uint32_t base = static_cast<std::uint32_t>(out.paras_.size());
+        bases.push_back(base);
+        for (DocEntry& d : p.docs_) {
+            d.firstPara += base;
+            out.docs_.push_back(std::move(d));
+        }
+        out.paras_.insert(out.paras_.end(), std::make_move_iterator(p.paras_.begin()), std::make_move_iterator(p.paras_.end()));
+        out.pages_.insert(out.pages_.end(), p.pages_.begin(), p.pages_.end());
+        out.failed_.insert(out.failed_.end(), p.failed_.begin(), p.failed_.end());
+    }
+    // 구획마다 독립이므로 스레드별로 나눠 결합. 결합 순서는 부분 색인 순서 그대로
+    std::atomic<std::size_t> next{0};
+    auto work = [&] {
+        for (std::size_t s; (s = next.fetch_add(1)) < kShards;) {
+            Postings& mine = out.shards_[s];
+            for (std::size_t k = 0; k < parts.size(); ++k) {
+                for (auto& kv : parts[k].shards_[s]) {
+                    std::vector<std::uint32_t>& list = mine[kv.first];
+                    if (list.empty() && bases[k] == 0) {
+                        list.swap(kv.second);
+                        continue;
+                    }
+                    for (std::uint32_t id : kv.second) list.push_back(id + bases[k]);
+                }
+                Postings().swap(parts[k].shards_[s]);  // 메모리 즉시 반환
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < std::max(1u, threads); ++t) pool.emplace_back(work);
+    work();
+    for (std::thread& t : pool) t.join();
+    parts.clear();
+    return out;
 }
 
 void Index::retain(const std::vector<bool>& keep) {
@@ -166,14 +235,16 @@ void Index::retain(const std::vector<bool>& keep) {
         d.firstPara = first;
         docs.push_back(std::move(d));
     }
-    for (auto it = postings_.begin(); it != postings_.end();) {
-        std::vector<std::uint32_t>& list = it->second;
-        std::size_t n = 0;
-        for (std::uint32_t id : list) {
-            if (remap[id] != kGone) list[n++] = remap[id];
+    for (Postings& shard : shards_) {
+        for (auto it = shard.begin(); it != shard.end();) {
+            std::vector<std::uint32_t>& list = it->second;
+            std::size_t n = 0;
+            for (std::uint32_t id : list) {
+                if (remap[id] != kGone) list[n++] = remap[id];
+            }
+            list.resize(n);
+            it = list.empty() ? shard.erase(it) : std::next(it);
         }
-        list.resize(n);
-        it = list.empty() ? postings_.erase(it) : std::next(it);
     }
     docs_.swap(docs);
     paras_.swap(paras);
@@ -220,10 +291,20 @@ void Index::save(const std::filesystem::path& file) const {
 
     // 이진 탐색을 위한 토큰 정렬
     std::vector<const std::pair<const std::string, std::vector<std::uint32_t>>*> sorted;
-    sorted.reserve(postings_.size());
-    for (const auto& kv : postings_) sorted.push_back(&kv);
+    sorted.reserve(tokenCount());
+    for (const Postings& shard : shards_) {
+        for (const auto& kv : shard) sorted.push_back(&kv);
+    }
     std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->first < b->first; });
     std::string table, names, lists;
+    std::size_t listBytes = 0, nameBytes = 0;
+    for (const auto* kv : sorted) {
+        listBytes += kv->second.size() * 2;
+        nameBytes += kv->first.size();
+    }
+    table.reserve(sorted.size() * kTokenEntrySize);
+    names.reserve(nameBytes);
+    lists.reserve(listBytes);
     for (const auto* kv : sorted) {
         putNum<std::uint64_t>(table, names.size());
         putNum<std::uint32_t>(table, static_cast<std::uint32_t>(kv->first.size()));
@@ -287,11 +368,10 @@ Index Index::load(const std::filesystem::path& file) {
         idx.paras_.emplace_back(m.paragraph(i));
         idx.pages_.push_back(m.paragraphPage(i));
     }
-    idx.postings_.reserve(m.tokenCount());
     for (std::size_t i = 0; i < m.tokenCount(); ++i) {
         std::vector<std::uint32_t> list;
         std::string token = m.tokenAt(i, list);
-        idx.postings_.emplace(std::move(token), std::move(list));
+        idx.shards_[shardOf(token)].emplace(std::move(token), std::move(list));
     }
     return idx;
 }

@@ -110,9 +110,7 @@ Index extractAll(const std::vector<FileInfo>& files, std::vector<Outcome>& outco
     for (std::thread& t : pool) t.join();
     if (fatal) std::rethrow_exception(fatal);
 
-    Index merged;
-    for (Index& p : partial) merged.append(std::move(p));
-    return merged;
+    return Index::merge(partial, threads);
 }
 
 }  // namespace

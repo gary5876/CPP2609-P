@@ -62,15 +62,17 @@ class Index : public IndexView {
 public:
     const std::vector<DocEntry>& documents() const override { return docs_; }
     std::size_t paragraphCount() const override { return paras_.size(); }
-    std::size_t tokenCount() const override { return postings_.size(); }
+    std::size_t tokenCount() const override;
     std::string_view paragraph(std::uint32_t id) const override { return paras_[id]; }
     std::uint32_t paragraphPage(std::uint32_t id) const override { return pages_[id]; }
     bool postings(const std::string& token, std::vector<std::uint32_t>& out) const override;
 
     void addDocument(const Document& doc, std::int64_t mtime, std::uint64_t size, std::uint64_t hash = 0,
                      std::int64_t modified = 0);
-    // 다른 색인을 뒤에 결합 (멀티스레드 부분 색인 병합)
+    // 다른 색인을 뒤에 결합
     void append(Index&& other);
+    // 부분 색인들을 순서대로 결합. 토큰 구획별로 병렬 처리
+    static Index merge(std::vector<Index>& parts, unsigned threads);
     // keep[i]가 참인 문서만 남김 (증분 색인)
     void retain(const std::vector<bool>& keep);
     void updateTimes(std::uint32_t doc, std::int64_t mtime, std::int64_t modified);
@@ -89,7 +91,10 @@ private:
     std::vector<FailedFile> failed_;
     std::vector<std::string> paras_;
     std::vector<std::uint32_t> pages_;
-    std::unordered_map<std::string, std::vector<std::uint32_t>> postings_;
+    using Postings = std::unordered_map<std::string, std::vector<std::uint32_t>>;
+    static const std::size_t kShards = 64;  // 토큰 해시 기준 구획 (병렬 병합 단위)
+    static std::size_t shardOf(const std::string& token);
+    std::vector<Postings> shards_ = std::vector<Postings>(kShards);
 };
 
 // 색인 파일 메모리 맵 조회. 필요한 토큰과 문단만 읽음
