@@ -4,3 +4,4 @@ Sources/build/
 Sources/bin/
 *.o
 *.idx
+Reports/*.docx
