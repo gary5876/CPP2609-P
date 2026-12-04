@@ -3,6 +3,11 @@ cmake_minimum_required(VERSION 3.16)
 project(HanSeek LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+# Windows: C 런타임을 실행 파일에 포함 (별도 설치 불필요)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
   add_compile_options(/utf-8 /W3)  # 소스의 한글 문자열을 UTF-8로 컴파일

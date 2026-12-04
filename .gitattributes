@@ -1,0 +1,6 @@
+# 시험 문서는 줄바꿈 변환 없이 그대로
+Sources/tests/fixtures/** binary
+Sources/samples/** binary
+*.hwp binary
+*.hwpx binary
+*.pdf binary

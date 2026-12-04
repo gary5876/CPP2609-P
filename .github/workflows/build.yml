@@ -1,0 +1,55 @@
+name: Build and test
+
+on:
+  push:
+    paths:
+      - 'Sources/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (MSVC)
+        working-directory: Sources
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release --parallel
+      - name: Unit tests
+        working-directory: Sources
+        run: build\Release\hanseek_tests.exe tests\fixtures
+      - name: Index and search samples
+        working-directory: Sources
+        run: |
+          build\Release\hanseek.exe index samples tests\fixtures --db sample.idx
+          build\Release\hanseek.exe search 예산 집행 --db sample.idx
+          build\Release\hanseek.exe search 장학금 --type pdf --db sample.idx
+          build\Release\hanseek.exe stats --db sample.idx
+          '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | build\Release\hanseek.exe mcp --db sample.idx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hanseek-windows
+          path: Sources/build/Release/hanseek.exe
+          if-no-files-found: error
+
+  unix:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and unit tests
+        working-directory: Sources
+        run: make -j4 && make test
+      - name: Index and search samples
+        working-directory: Sources
+        run: |
+          ./bin/hanseek index samples tests/fixtures --db sample.idx
+          ./bin/hanseek search 예산 집행 --db sample.idx
+          ./bin/hanseek stats --db sample.idx
