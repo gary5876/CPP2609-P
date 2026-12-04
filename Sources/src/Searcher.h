@@ -21,10 +21,23 @@ struct Query {
 
 Query parseQuery(const std::string& text);
 
+// 결과를 좁히는 조건. 기본값은 제한 없음
+struct Filter {
+    std::vector<std::string> formats;  // "hwp", "pdf" 등
+    std::string folder;                // 정규화된 절대 경로
+    std::int64_t after = INT64_MIN;    // 수정 시각 하한 (Unix 초, 포함)
+    std::int64_t before = INT64_MAX;   // 수정 시각 상한 (Unix 초, 미포함)
+
+    bool matches(const DocEntry& doc) const;
+};
+
+// "2026-11-01" -> 그날 0시 (현지 시각, Unix 초). 형식이 틀리면 false
+bool parseDate(const std::string& text, std::int64_t& out, int addDays = 0);
+
 struct SearchHit {
     std::uint32_t doc = 0;
-    double score = 0;
-    std::vector<std::uint32_t> paragraphs;  // 검색어가 나온 문단 번호 (문맥 표시용)
+    double score = 0;                       // BM25 점수
+    std::vector<std::uint32_t> paragraphs;  // 일치 문단, 여러 검색어가 함께 나온 문단 우선
 };
 
 struct SearchResult {
@@ -33,7 +46,7 @@ struct SearchResult {
     double milliseconds = 0;
 };
 
-SearchResult search(const IndexView& index, const Query& query, std::size_t limit = 20);
+SearchResult search(const IndexView& index, const Query& query, std::size_t limit = 20, const Filter& filter = {});
 
 // 문단에서 검색어 주변만 잘라 보여 준다. 검색어 앞뒤에 mark 문자열을 붙인다.
 std::string makeSnippet(std::string_view paragraph, const std::vector<std::string>& terms,

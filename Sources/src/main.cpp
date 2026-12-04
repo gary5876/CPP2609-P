@@ -1,6 +1,6 @@
 // HanSeek CLI
 //   hanseek index [폴더...] [--full] [--threads N] [--db 파일]
-//   hanseek search <검색어> [--db 파일] [--limit N]
+//   hanseek search <검색어> [--type 형식] [--folder 폴더] [--after 날짜] [--before 날짜] [--limit N] [--db 파일]
 //   hanseek extract <파일>
 //   hanseek stats [--db 파일]
 #include <chrono>
@@ -40,6 +40,7 @@ struct Options {
     std::size_t limit = 10;
     unsigned threads = 0;  // 0이면 CPU 코어 수
     bool full = false;     // 기존 색인을 버리고 새로 색인
+    Filter filter;
 };
 
 void printUsage() {
@@ -48,10 +49,15 @@ void printUsage() {
               << "  hanseek index [폴더...] [--full] [--threads N] [--db 파일]\n"
               << "                                         폴더 안의 HWP, HWPX, TXT 문서를 색인\n"
               << "                                         다시 실행하면 바뀐 파일만 갱신 (폴더 생략 가능)\n"
-              << "  hanseek search <검색어> [--db 파일] [--limit N]\n"
+              << "  hanseek search <검색어> [필터] [--limit N] [--db 파일]\n"
               << "                                         색인에서 검색 (기본 10개)\n"
               << "  hanseek extract <파일>                 문서 한 개의 본문을 출력\n"
               << "  hanseek stats [--db 파일]              색인 정보 출력\n\n"
+              << "필터:\n"
+              << "  --type hwp,pdf        파일 형식\n"
+              << "  --folder <폴더>       이 폴더 안의 문서만\n"
+              << "  --after 2026-11-01    이날부터 수정된 문서만\n"
+              << "  --before 2026-11-30   이날까지 수정된 문서만\n\n"
               << "검색어 예:\n"
               << "  hanseek search 예산 집행               두 단어가 모두 들어 있는 문서\n"
               << "  hanseek search \"\\\"예산 집행\\\"\"           구문 그대로 들어 있는 문서\n"
@@ -74,6 +80,11 @@ std::string displayPath(const std::string& path) {
     return path.substr(cwd.back() == '/' || cwd.back() == '\\' ? cwd.size() : cwd.size() + 1);
 }
 
+bool badDate() {
+    std::cerr << "날짜는 2026-11-01 형식으로 적으세요\n";
+    return false;
+}
+
 bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
     if (argv.empty()) return false;
     opt.command = argv[0];
@@ -90,6 +101,17 @@ bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
                 std::cerr << "--threads 뒤에는 0부터 256 사이 숫자를 적으세요\n";
                 return false;
             }
+        } else if (argv[i] == "--type" && i + 1 < argv.size()) {
+            std::string list = toLowerAscii(argv[++i]) + ",";  // 쉼표로 여러 개
+            for (std::size_t from = 0, to; (to = list.find(',', from)) != std::string::npos; from = to + 1) {
+                if (to > from) opt.filter.formats.push_back(list.substr(from, to - from));
+            }
+        } else if (argv[i] == "--folder" && i + 1 < argv.size()) {
+            opt.filter.folder = canonicalUtf8(utf8ToPath(argv[++i]));
+        } else if (argv[i] == "--after" && i + 1 < argv.size()) {
+            if (!parseDate(argv[++i], opt.filter.after)) return badDate();
+        } else if (argv[i] == "--before" && i + 1 < argv.size()) {
+            if (!parseDate(argv[++i], opt.filter.before, 1)) return badDate();  // 그날까지 포함
         } else if (argv[i] == "--full") {
             opt.full = true;
         } else {
@@ -195,7 +217,7 @@ int cmdSearch(const Options& opt) {
     for (const std::string& a : opt.args) text += (text.empty() ? "" : " ") + a;
     Query query = parseQuery(text);
     MappedIndex index(utf8ToPath(opt.db));
-    SearchResult result = search(index, query, opt.limit);
+    SearchResult result = search(index, query, opt.limit, opt.filter);
 
     bool color = useColor();
     std::string open = color ? "\033[1;33m" : "[", close = color ? "\033[0m" : "]";

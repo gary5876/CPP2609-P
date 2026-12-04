@@ -1,6 +1,7 @@
 // HanSeek 단위 테스트
 // 사용법: hanseek_tests <fixtures 폴더>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -403,6 +404,69 @@ void testIncremental() {
     CHECK(search(idx, parseQuery("외부")).hits.size() == 1);
 }
 
+void testBm25() {
+    // 손으로 계산한 값과 비교: N=3, df=2, 문서 길이 4, 2, 6
+    Index idx;
+    idx.addDocument({"a.txt", "txt", {"예산 집행 결과 보고"}, {}}, 0, 0);
+    idx.addDocument({"b.txt", "txt", {"예산 예산"}, {}}, 0, 0);
+    idx.addDocument({"c.txt", "txt", {"회의 일정 장소 안내 참석 명단"}, {}}, 0, 0);
+    CHECK(idx.documents()[0].length == 4 && idx.documents()[1].length == 2 && idx.documents()[2].length == 6);
+    SearchResult r = search(idx, parseQuery("예산"));
+    double idf = std::log(1.0 + (3 - 2 + 0.5) / (2 + 0.5));
+    double a = idf * 1 * 2.2 / (1 + 1.2 * (0.25 + 0.75 * 4 / 4.0));
+    double b = idf * 2 * 2.2 / (2 + 1.2 * (0.25 + 0.75 * 2 / 4.0));
+    CHECK(r.hits.size() == 2 && r.hits[0].doc == 1);  // 짧고 많이 나온 문서 우선
+    CHECK(r.hits.size() == 2 && std::abs(r.hits[0].score - b) < 1e-9 && std::abs(r.hits[1].score - a) < 1e-9);
+
+    // 긴 문서에 한 번 나온 것보다 짧은 문서에 한 번 나온 것이 앞
+    Index idx2;
+    Document longDoc{"긴.txt", "txt", {"예산"}, {}};
+    for (int i = 0; i < 100; ++i) longDoc.paragraphs.push_back("다른 내용 " + std::to_string(i));
+    idx2.addDocument(longDoc, 0, 0);
+    idx2.addDocument({"짧은.txt", "txt", {"예산 안내"}, {}}, 0, 0);
+    CHECK(paths(idx2, search(idx2, parseQuery("예산"))).front() == "짧은.txt");
+
+    // 두 검색어가 함께 나온 문단이 미리보기 맨 앞
+    Index idx3;
+    idx3.addDocument({"d.txt", "txt", {"예산 편성", "집행 일정", "예산 집행 결과"}, {}}, 0, 0);
+    SearchResult r3 = search(idx3, parseQuery("예산 집행"));
+    CHECK(r3.hits.size() == 1 && r3.hits[0].paragraphs.size() == 3 && r3.hits[0].paragraphs[0] == 2);
+
+    // "한 글자" 구간이 따로 있어도 긴 낱말 안의 글자까지 검색
+    Index idx4;
+    idx4.addDocument({"e.txt", "txt", {"법 개정"}, {}}, 0, 0);
+    idx4.addDocument({"f.txt", "txt", {"민법 총칙"}, {}}, 0, 0);
+    CHECK(search(idx4, parseQuery("법")).totalDocs == 2);
+}
+
+void testFilter() {
+    Index idx;
+    std::int64_t nov1 = 0, nov10 = 0;
+    CHECK(parseDate("2026-11-01", nov1) && parseDate("2026-11-10", nov10));
+    idx.addDocument({"/문서/a.hwp", "hwp", {"예산"}, {}}, 0, 0, 0, nov1);
+    idx.addDocument({"/문서/b.pdf", "pdf", {"예산"}, {}}, 0, 0, 0, nov10 + 3600);
+    idx.addDocument({"/문서2/c.hwp", "hwp", {"예산"}, {}}, 0, 0, 0, nov10);
+    auto count = [&](const Filter& f) { return search(idx, parseQuery("예산"), 20, f).totalDocs; };
+    Filter f;
+    CHECK(count(f) == 3);
+    f.formats = {"hwp"};
+    CHECK(count(f) == 2);
+    f.formats = {"hwp", "pdf"};
+    CHECK(count(f) == 3);
+    f = Filter();
+    f.folder = "/문서";
+    CHECK(count(f) == 2);  // "/문서2"는 제외
+    f = Filter();
+    f.after = nov10;
+    CHECK(count(f) == 2);
+    f = Filter();
+    CHECK(parseDate("2026-11-09", f.before, 1) && count(f) == 1);
+    CHECK(parseDate("2026-11-10", f.before, 1) && count(f) == 3);  // 그날 오후 문서 포함
+    std::int64_t dummy = 0;
+    CHECK(!parseDate("2026-02-30", dummy) && !parseDate("2026/11/01", dummy) && !parseDate("내일", dummy));
+    CHECK(parseDate("2028-02-29", dummy));
+}
+
 void testPaths() {
     CHECK(isInside("/a/b/c.txt", "/a/b"));
     CHECK(!isInside("/a/bc/c.txt", "/a/b"));  // 이름 앞부분만 같은 폴더
@@ -431,6 +495,8 @@ int main(int argc, char** argv) {
         {"깨진 색인 파일", testBrokenIndexFile},
         {"폴더 색인", testBuildIndex},
         {"경로와 해시", testPaths},
+        {"BM25 순위", testBm25},
+        {"필터", testFilter},
         {"멀티스레드 색인", testThreads},
         {"증분 색인", testIncremental},
     };
