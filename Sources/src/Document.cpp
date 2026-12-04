@@ -29,14 +29,20 @@ void addParagraph(Document& doc, std::string text) {
     }
     std::size_t start = text.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return;  // 빈 문단은 넣지 않는다
-    doc.paragraphs.push_back(text.substr(start));
+    doc.paragraphs.push_back(composeHangul(text.substr(start)));
 }
 
 Document DocumentReader::read(const std::filesystem::path& file) const { return parse(file, readAllBytes(file)); }
 
 Document TextReader::parse(const std::filesystem::path& file, std::vector<unsigned char> bytes) const {
     std::string text(bytes.begin(), bytes.end());
-    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);  // UTF-8 BOM
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) {  // UTF-8 BOM
+        text.erase(0, 3);
+    } else if (text.compare(0, 2, "\xFF\xFE") == 0) {  // UTF-16LE BOM
+        text = utf16leToUtf8(bytes.data() + 2, bytes.size() - 2);
+    } else if (!isValidUtf8(text)) {  // 예전 한글 Windows 메모장
+        text = cp949ToUtf8(text);
+    }
     Document doc;
     doc.path = pathToUtf8(file);
     doc.format = format();

@@ -11,7 +11,7 @@ LIB_OBJ = $(patsubst src/%.cpp,$(BUILD)/%.o,$(LIB_SRC)) $(BUILD)/miniz.o
 
 all: bin/hanseek bin/hanseek_tests
 
-$(BUILD)/%.o: src/%.cpp src/*.h | $(BUILD)
+$(BUILD)/%.o: src/%.cpp src/*.h src/*.inc | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/miniz.o: third_party/miniz/miniz.c | $(BUILD)

@@ -66,6 +66,22 @@ void testUtf() {
     CHECK(toLowerAscii("HWP 한글") == "hwp 한글");
 }
 
+void testKoreanEncodings() {
+    CHECK(isValidUtf8("한글 abc") && isValidUtf8("") && isValidUtf8("a"));
+    CHECK(!isValidUtf8("\xC7\xD1") && !isValidUtf8("\xED\x95") && !isValidUtf8("\xC0\x80"));
+    CHECK(cp949ToUtf8("\xC7\xD1\xB1\xDB HWP") == "한글 HWP");
+    CHECK(cp949ToUtf8("\x8C\x63") == "똠");  // CP949 확장 글자
+    CHECK(cp949ToUtf8("\xC7") == "\xEF\xBF\xBD");
+    CHECK(composeHangul("\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB\xE1\x84\x80\xE1\x85\xB3\xE1\x86\xAF") == "한글");
+    CHECK(composeHangul("그대로 abc") == "그대로 abc");
+    CHECK(parseQuery("\xE1\x84\x80\xE1\x85\xA1").terms[0] == "가");
+    // 텍스트 파일 인코딩 판별
+    Document cp = TextReader().parse("a.txt", {0xC7, 0xD1, 0xB1, 0xDB});
+    CHECK(cp.paragraphs.size() == 1 && cp.paragraphs[0] == "한글");
+    Document u16 = TextReader().parse("a.txt", {0xFF, 0xFE, 0x00, 0xAC, 0x41, 0x00});
+    CHECK(u16.paragraphs.size() == 1 && u16.paragraphs[0] == "가A");
+}
+
 // ---------------- 토큰화 ----------------
 void testTokenizer() {
     std::vector<std::string> t = tokenize("예산을 집행");
@@ -482,6 +498,7 @@ int main(int argc, char** argv) {
     if (argc > 1) g_fixtures = argv[1];
     std::vector<std::pair<std::string, std::function<void()>>> tests = {
         {"인코딩 변환", testUtf},
+        {"한글 인코딩", testKoreanEncodings},
         {"토큰화", testTokenizer},
         {"HWP PARA_TEXT 해석", testParaText},
         {"HWPX XML 해석", testHwpxXml},

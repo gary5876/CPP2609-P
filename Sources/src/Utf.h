@@ -20,6 +20,18 @@ std::string u32ToUtf8(const std::u32string& s);
 // UTF-16LE 바이트 배열을 UTF-8로 바꾼다. (HWP 파일 안의 글자가 이 형식이다)
 std::string utf16leToUtf8(const std::uint8_t* data, std::size_t byteLength);
 
+// 올바른 UTF-8인지 검사
+bool isValidUtf8(const std::string& s);
+
+// CP949(EUC-KR 포함)를 UTF-8로 변환. 해석 불가 바이트는 U+FFFD
+std::string cp949ToUtf8(const std::string& s);
+
+// CP949 두 바이트 문자의 코드포인트, 없으면 0
+char32_t cp949Char(unsigned char lead, unsigned char trail);
+
+// 자모로 분리된 한글(NFD)을 완성형으로 결합. macOS 파일과 일부 PDF에 나타남
+std::string composeHangul(const std::string& s);
+
 // ASCII 영문자만 소문자로 바꾼다. 한글 바이트는 그대로 두므로 바이트 위치가 바뀌지 않는다.
 std::string toLowerAscii(std::string s);
 

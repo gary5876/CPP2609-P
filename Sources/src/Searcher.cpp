@@ -124,7 +124,8 @@ bool parseDate(const std::string& text, std::int64_t& out, int addDays) {
     return true;
 }
 
-Query parseQuery(const std::string& text) {
+Query parseQuery(const std::string& input) {
+    const std::string text = composeHangul(input);
     Query q;
     std::size_t i = 0;
     while (i < text.size()) {

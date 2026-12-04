@@ -94,6 +94,80 @@ std::string utf16leToUtf8(const std::uint8_t* data, std::size_t byteLength) {
     return out;
 }
 
+bool isValidUtf8(const std::string& s) {
+    for (std::size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        std::size_t extra = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 4;
+        if (extra == 4 || i + extra >= s.size() + (extra == 0)) return false;
+        char32_t cp = extra == 0 ? c : c & (0x3F >> extra);
+        for (std::size_t k = 1; k <= extra; ++k) {
+            unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        const char32_t smallest[] = {0, 0x80, 0x800, 0x10000};
+        if (cp < smallest[extra] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += extra + 1;
+    }
+    return true;
+}
+
+namespace {
+
+const std::uint16_t kCp949[126][190] = {
+#include "Cp949Table.inc"
+};
+
+}  // namespace
+
+char32_t cp949Char(unsigned char lead, unsigned char trail) {
+    if (lead < 0x81 || lead > 0xFE || trail < 0x41 || trail > 0xFE) return 0;
+    return kCp949[lead - 0x81][trail - 0x41];
+}
+
+std::string cp949ToUtf8(const std::string& s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out += s[i];
+            continue;
+        }
+        char32_t cp = i + 1 < s.size() ? cp949Char(c, static_cast<unsigned char>(s[i + 1])) : 0;
+        appendUtf8(out, cp == 0 ? 0xFFFD : cp);
+        if (cp != 0) ++i;
+    }
+    return out;
+}
+
+std::string composeHangul(const std::string& s) {
+    // 첫가끝 자모(U+1100~U+11FF)는 UTF-8에서 E1 84~E1 87로 시작
+    bool found = false;
+    for (std::size_t i = 0; i + 1 < s.size() && !found; ++i) {
+        unsigned char b = static_cast<unsigned char>(s[i + 1]);
+        found = static_cast<unsigned char>(s[i]) == 0xE1 && b >= 0x84 && b <= 0x87;
+    }
+    if (!found) return s;
+    std::u32string in = utf8ToU32(s), out;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        char32_t c = in[i];
+        if (!out.empty()) {
+            char32_t& last = out.back();
+            if (last >= 0x1100 && last <= 0x1112 && c >= 0x1161 && c <= 0x1175) {  // 초성 + 중성
+                last = 0xAC00 + ((last - 0x1100) * 21 + (c - 0x1161)) * 28;
+                continue;
+            }
+            bool noFinal = last >= 0xAC00 && last <= 0xD7A3 && (last - 0xAC00) % 28 == 0;
+            if (noFinal && c >= 0x11A8 && c <= 0x11C2) {  // + 종성
+                last += c - 0x11A7;
+                continue;
+            }
+        }
+        out += c;
+    }
+    return u32ToUtf8(out);
+}
+
 std::string toLowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
