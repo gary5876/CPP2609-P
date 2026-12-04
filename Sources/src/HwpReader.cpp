@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "CfbReader.h"
+#include "Crypto.h"
 #include "Readers.h"
 #include "Utf.h"
 #include "miniz.h"
@@ -20,6 +21,38 @@ std::vector<unsigned char> inflateRaw(const std::vector<unsigned char>& in) {
     std::vector<unsigned char> out(static_cast<unsigned char*>(p), static_cast<unsigned char*>(p) + outLen);
     mz_free(p);
     return out;
+}
+
+const int kTagDistributeData = 28;  // HWPTAG_BEGIN(16) + 12
+
+// 배포용 문서: 첫 레코드(256바이트)를 MSVC rand()로 풀어 AES-128 키를 얻고 나머지를 ECB로 복호화
+std::vector<unsigned char> decryptDistribution(const std::vector<unsigned char>& stream) {
+    if (stream.size() < 260) throw ReadError("배포용 문서: 섹션이 너무 짧습니다");
+    std::uint32_t header;
+    std::memcpy(&header, stream.data(), 4);
+    if ((header & 0x3FF) != kTagDistributeData || ((header >> 20) & 0xFFF) != 256) {
+        throw ReadError("배포용 문서: 배포 정보 레코드가 없습니다");
+    }
+    std::vector<unsigned char> data(stream.begin() + 4, stream.begin() + 260);
+    std::uint32_t seed = data[0] | (data[1] << 8) | (data[2] << 16) | (static_cast<std::uint32_t>(data[3]) << 24);
+    std::uint32_t state = seed;
+    auto rand = [&state] {
+        state = state * 214013u + 2531011u;
+        return (state >> 16) & 0x7FFF;
+    };
+    unsigned char key = 0;
+    int left = 0;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        if (left == 0) {
+            key = static_cast<unsigned char>(rand() & 0xFF);
+            left = static_cast<int>(rand() & 0xF) + 1;
+        }
+        if (i >= 4) data[i] ^= key;
+        --left;
+    }
+    std::size_t offset = 4 + (seed & 0xF);
+    Bytes aesKey(data.begin() + static_cast<std::ptrdiff_t>(offset), data.begin() + static_cast<std::ptrdiff_t>(offset + 16));
+    return aesEcbDecrypt(aesKey, Bytes(stream.begin() + 260, stream.end()));
 }
 
 int sectionNumber(const std::string& path) {
@@ -96,11 +129,12 @@ Document HwpReader::parse(const std::filesystem::path& file, std::vector<unsigne
     std::memcpy(&flags, header.data() + 36, 4);
     bool compressed = flags & 0x1;
     if (flags & 0x2) throw ReadError("암호가 걸린 문서입니다");
-    if (flags & 0x4) throw ReadError("배포용 문서는 아직 지원하지 않습니다");
+    bool distribution = flags & 0x4;  // 본문이 ViewText 아래 암호화되어 있음
+    const std::string prefix = distribution ? "ViewText/Section" : "BodyText/Section";
 
     std::vector<std::string> sections;
     for (const std::string& p : cfb.streamPaths()) {
-        if (p.rfind("BodyText/Section", 0) == 0) sections.push_back(p);
+        if (p.rfind(prefix, 0) == 0) sections.push_back(p);
     }
     std::sort(sections.begin(), sections.end(), [](const std::string& a, const std::string& b) {
         return sectionNumber(a) < sectionNumber(b);
@@ -112,6 +146,7 @@ Document HwpReader::parse(const std::filesystem::path& file, std::vector<unsigne
     doc.format = format();
     for (const std::string& s : sections) {
         std::vector<unsigned char> raw = cfb.readStream(s);
+        if (distribution) raw = decryptDistribution(raw);
         parseSection(compressed ? inflateRaw(raw) : raw, doc);
     }
     return doc;

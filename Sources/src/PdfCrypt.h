@@ -5,15 +5,9 @@
 #include <string>
 #include <vector>
 
+#include "Crypto.h"
+
 namespace hanseek {
-
-using Bytes = std::vector<unsigned char>;
-
-Bytes md5(const Bytes& in);
-Bytes sha2(const Bytes& in, int bits);  // 256, 384, 512
-Bytes rc4(const Bytes& key, const Bytes& in);
-Bytes aesCbcDecrypt(const Bytes& key, const Bytes& iv, const Bytes& in);  // 패딩 유지
-Bytes aesCbcEncrypt(const Bytes& key, const Bytes& iv, const Bytes& in);  // 블록 배수 입력
 
 class PdfCrypt {
 public:

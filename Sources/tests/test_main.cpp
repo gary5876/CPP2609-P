@@ -59,6 +59,18 @@ std::filesystem::path fixture(const std::string& name) {
 }
 
 // ---------------- 인코딩 ----------------
+Bytes bytesOf(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+std::string hex(const Bytes& b) {
+    std::string out;
+    for (unsigned char c : b) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
+}
+
+
 void testUtf() {
     // "가A" = UTF-16LE 00 AC 41 00
     const unsigned char u16[] = {0x00, 0xAC, 0x41, 0x00};
@@ -155,6 +167,15 @@ void testHwpFile() {
     CHECK(anyParagraphHas(d, "교과목코드"));  // 표 안의 글자
 }
 
+// 배포용 문서 (본문이 AES-128로 암호화된 ViewText 섹션)
+void testDistributionHwp() {
+    Document d = ReaderRegistry().read(fixture("distribution.hwp"));
+    CHECK(d.paragraphs.size() == 52);
+    CHECK(!d.paragraphs.empty() && d.paragraphs[0] == "강남세움복지관 공고 제 2024-08호");
+    CHECK(anyParagraphHas(d, "시설관리원 용역업체 선정 입찰공고"));
+    CHECK(hex(aesEcbDecrypt(Bytes(16, 0), Bytes(16, 0))) == "140f0f1011b5223d79587717ffd9ec3a");
+}
+
 // 머리부가 깨진 HWP: 비정상 종료 없이 예외
 void testBrokenHwp() {
     std::vector<unsigned char> good = readAllBytes(fixture("form.hwp"));
@@ -209,17 +230,6 @@ void testUnsupported() {
 }
 
 // ---------------- PDF ----------------
-Bytes bytesOf(const std::string& s) { return Bytes(s.begin(), s.end()); }
-
-std::string hex(const Bytes& b) {
-    std::string out;
-    for (unsigned char c : b) {
-        out += "0123456789abcdef"[c >> 4];
-        out += "0123456789abcdef"[c & 15];
-    }
-    return out;
-}
-
 // 본문 연산자를 담은 최소 PDF 생성. 상호 참조 표는 일부러 틀린 위치
 std::string miniPdf(const std::string& content) {
     return "%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n"
@@ -442,8 +452,8 @@ void testBrokenIndexFile() {
 void testBuildIndex() {
     IndexReport report;
     Index idx = buildIndex(utf8ToPath(g_fixtures), report);
-    CHECK(report.scanned == 11);  // form.hwp, form.hwpx, sample.txt, PDF 8개
-    CHECK(report.indexed == 10);
+    CHECK(report.scanned == 13);  // HWP 2개, HWPX, TXT, MD, PDF 8개
+    CHECK(report.indexed == 12);
     CHECK(report.failures.size() == 1);  // 열기 암호가 있는 PDF
     CHECK(search(idx, parseQuery("교과목코드")).totalDocs == 2);
     CHECK(search(idx, parseQuery("HanSeek")).totalDocs == 8);  // sample.txt, PDF 7개
@@ -726,6 +736,7 @@ int main(int argc, char** argv) {
         {"HWP PARA_TEXT 해석", testParaText},
         {"HWPX XML 해석", testHwpxXml},
         {"HWP 파일 읽기", testHwpFile},
+        {"배포용 HWP 파일", testDistributionHwp},
         {"깨진 HWP 파일", testBrokenHwp},
         {"HWPX 파일 읽기", testHwpxFile},
         {"PDF 파일 읽기", testPdfFile},
