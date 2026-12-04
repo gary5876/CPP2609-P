@@ -35,6 +35,7 @@ CfbReader::CfbReader(std::vector<unsigned char> data) : data_(std::move(data)) {
     std::uint16_t sectorShift = data_[0x1E] | (data_[0x1F] << 8);
     std::uint16_t miniShift = data_[0x20] | (data_[0x21] << 8);
     if (sectorShift != 9 && sectorShift != 12) throw ReadError("CFB: 지원하지 않는 섹터 크기");
+    if (miniShift != 6) throw ReadError("CFB: 지원하지 않는 미니 섹터 크기");
     sectorSize_ = 1u << sectorShift;
     miniSectorSize_ = 1u << miniShift;
     miniCutoff_ = u32(0x38);

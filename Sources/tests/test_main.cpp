@@ -152,6 +152,28 @@ void testHwpFile() {
     CHECK(anyParagraphHas(d, "교과목코드"));  // 표 안의 글자
 }
 
+// 머리부가 깨진 HWP: 비정상 종료 없이 예외
+void testBrokenHwp() {
+    std::vector<unsigned char> good = readAllBytes(fixture("form.hwp"));
+    for (std::size_t at : {std::size_t(0x1E), std::size_t(0x20), std::size_t(0x21)}) {
+        std::vector<unsigned char> bad = good;
+        bad[at] = 192;
+        bool threw = false;
+        try {
+            HwpReader().parse("bad.hwp", bad);
+        } catch (const ReadError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    for (std::size_t n = 0; n < good.size(); n += 509) {  // 잘린 파일
+        try {
+            HwpReader().parse("cut.hwp", std::vector<unsigned char>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(n)));
+        } catch (const ReadError&) {
+        }
+    }
+}
+
 void testHwpxFile() {
     ReaderRegistry reg;
     Document d = reg.read(fixture("form.hwpx"));
@@ -615,6 +637,7 @@ int main(int argc, char** argv) {
         {"HWP PARA_TEXT 해석", testParaText},
         {"HWPX XML 해석", testHwpxXml},
         {"HWP 파일 읽기", testHwpFile},
+        {"깨진 HWP 파일", testBrokenHwp},
         {"HWPX 파일 읽기", testHwpxFile},
         {"PDF 파일 읽기", testPdfFile},
         {"PDF 본문 해석", testPdfContent},
