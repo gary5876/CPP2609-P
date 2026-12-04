@@ -35,12 +35,28 @@ namespace {
 
 using namespace hanseek;
 
-const char* kDefaultDb = "hanseek.idx";
+// 기본 색인 파일: HANSEEK_DB 환경 변수, 없으면 홈 폴더의 .hanseek/hanseek.idx
+std::string defaultDb() {
+#ifdef _WIN32
+    auto env = [](const wchar_t* name) {
+        const wchar_t* v = _wgetenv(name);  // 한글 사용자 이름 대응
+        return v == nullptr ? std::string() : pathToUtf8(std::filesystem::path(v));
+    };
+    std::string custom = env(L"HANSEEK_DB"), home = env(L"USERPROFILE");
+#else
+    const char* c = std::getenv("HANSEEK_DB");
+    const char* h = std::getenv("HOME");
+    std::string custom = c == nullptr ? "" : c, home = h == nullptr ? "" : h;
+#endif
+    if (!custom.empty()) return custom;
+    if (home.empty()) return "hanseek.idx";
+    return pathToUtf8(utf8ToPath(home) / ".hanseek" / "hanseek.idx");
+}
 
 struct Options {
     std::string command;
     std::vector<std::string> args;
-    std::string db = kDefaultDb;
+    std::string db = defaultDb();
     std::size_t limit = 10;
     unsigned threads = 0;  // 0이면 CPU 코어 수
     bool full = false;     // 기존 색인을 버리고 새로 색인
@@ -67,7 +83,7 @@ void printUsage() {
               << "  hanseek search 예산 집행               두 단어가 모두 들어 있는 문서\n"
               << "  hanseek search \"\\\"예산 집행\\\"\"           구문 그대로 들어 있는 문서\n"
               << "  hanseek search 예산 -추경              \"추경\"이 들어 있는 문서는 제외\n\n"
-              << "색인 파일 기본값: " << kDefaultDb << " (현재 폴더)\n";
+              << "색인 파일 기본값: " << defaultDb() << " (환경 변수 HANSEEK_DB로 변경)\n";
 }
 
 // 숫자만으로 된 문자열 해석
@@ -193,6 +209,7 @@ int cmdIndex(const Options& opt) {
                                 if (tty) std::cerr << "\r읽은 문서: " << done << " / " << total << std::flush;
                             });
         if (tty) std::cerr << "\r                                        \r";
+        if (db.has_parent_path()) std::filesystem::create_directories(db.parent_path(), ec);
         index.save(db);
         paragraphs = index.paragraphCount();
         tokens = index.tokenCount();
@@ -286,10 +303,11 @@ int cmdMcp(const Options& opt) {
 
 int run(const std::vector<std::string>& argv) {
     Options opt;
-    if (!parseOptions(argv, opt) || opt.command == "help" || opt.command == "--help" || opt.command == "-h") {
+    if (argv.empty() || opt.command == "help" || argv[0] == "help" || argv[0] == "--help" || argv[0] == "-h") {
         printUsage();
         return argv.empty() ? 2 : 0;
     }
+    if (!parseOptions(argv, opt)) return 2;  // 옵션 오류는 parseOptions가 출력
     try {
         if (opt.command == "index") return cmdIndex(opt);
         if (opt.command == "search") return cmdSearch(opt);
