@@ -4,6 +4,7 @@
 //   hanseek extract <파일>
 //   hanseek stats [--db 파일]
 //   hanseek mcp [--db 파일]
+//   hanseek gui [--port N] [--no-browser] [--db 파일]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -15,12 +16,14 @@
 #include <vector>
 
 #include "Document.h"
+#include "GuiServer.h"
 #include "Index.h"
 #include "Indexer.h"
 #include "Launcher.h"
 #include "McpServer.h"
 #include "Searcher.h"
 #include "Utf.h"
+#include "Version.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -62,6 +65,8 @@ struct Options {
     unsigned threads = 0;  // 0이면 CPU 코어 수
     bool full = false;     // 기존 색인을 버리고 새로 색인
     std::size_t open = 0;  // 기본 프로그램으로 열 결과 번호, 0이면 열지 않음
+    unsigned port = 0;     // GUI 포트, 0이면 빈 포트
+    bool browser = true;   // GUI를 켤 때 브라우저도 열기
     Filter filter;
 };
 
@@ -76,7 +81,10 @@ void printUsage() {
               << "                                         --open 1은 첫 번째 결과를 기본 프로그램으로 열기\n"
               << "  hanseek extract <파일>                 문서 한 개의 본문을 출력\n"
               << "  hanseek stats [--db 파일]              색인 정보 출력\n"
-              << "  hanseek mcp [--db 파일]                AI 에이전트용 MCP 서버 실행\n\n"
+              << "  hanseek mcp [--db 파일]                AI 에이전트용 MCP 서버 실행\n"
+              << "  hanseek gui [--port N] [--no-browser] [--db 파일]\n"
+              << "                                         브라우저 화면으로 검색\n"
+              << "  hanseek version                        버전 출력\n\n"
               << "필터:\n"
               << "  --type hwp,pdf        파일 형식\n"
               << "  --folder <폴더>       이 폴더 안의 문서만\n"
@@ -138,6 +146,13 @@ bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
             if (!parseDate(argv[++i], opt.filter.after)) return badDate();
         } else if (argv[i] == "--before" && i + 1 < argv.size()) {
             if (!parseDate(argv[++i], opt.filter.before, 1)) return badDate();  // 그날까지 포함
+        } else if (argv[i] == "--port" && i + 1 < argv.size()) {
+            if (!parseNumber(argv[++i], opt.port) || opt.port > 65535) {
+                std::cerr << "--port 뒤에는 0부터 65535 사이 숫자를 적으세요\n";
+                return false;
+            }
+        } else if (argv[i] == "--no-browser") {
+            opt.browser = false;
         } else if (argv[i] == "--full") {
             opt.full = true;
         } else {
@@ -280,11 +295,40 @@ int cmdMcp(const Options& opt) {
     return 0;
 }
 
-int run(const std::vector<std::string>& argv) {
+int cmdGui(const Options& opt) {
+    std::string token = GuiServer::newToken();
+    GuiServer gui(std::filesystem::absolute(utf8ToPath(opt.db)), token,
+                  [](const std::string& path, bool reveal) { return reveal ? revealFile(path) : openFile(path); });
+    HttpServer server(gui, static_cast<std::uint16_t>(opt.port));
+    gui.onQuit([&server] { server.stop(); });
+    std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/#" + token;
+    std::cout << "HanSeek 화면: " << url << "\n끄려면 화면의 \"끄기\"를 누르거나 이 창을 닫으세요\n" << std::flush;
+    if (opt.browser && !openUrl(url)) std::cout << "브라우저를 열지 못했습니다. 위 주소를 브라우저에 붙여 넣으세요\n" << std::flush;
+    server.run();
+    gui.waitForIndexing();  // 색인 중에 끄면 저장까지 마치고 종료
+    return 0;
+}
+
+// 탐색기에서 두 번 눌러 실행했는지 판정. 이때는 콘솔에 이 프로그램만 있음
+bool startedByDoubleClick() {
+#ifdef _WIN32
+    DWORD processes[2];
+    return GetConsoleProcessList(processes, 2) == 1;
+#else
+    return false;
+#endif
+}
+
+int run(std::vector<std::string> argv) {
     Options opt;
-    if (argv.empty() || opt.command == "help" || argv[0] == "help" || argv[0] == "--help" || argv[0] == "-h") {
+    if (argv.empty() && startedByDoubleClick()) argv.push_back("gui");
+    if (argv.empty() || argv[0] == "help" || argv[0] == "--help" || argv[0] == "-h") {
         printUsage();
         return argv.empty() ? 2 : 0;
+    }
+    if (argv[0] == "version" || argv[0] == "--version") {
+        std::cout << "HanSeek " << kVersion << "\n";
+        return 0;
     }
     if (!parseOptions(argv, opt)) return 2;  // 옵션 오류는 parseOptions가 출력
     try {
@@ -293,6 +337,7 @@ int run(const std::vector<std::string>& argv) {
         if (opt.command == "extract") return cmdExtract(opt);
         if (opt.command == "stats") return cmdStats(opt);
         if (opt.command == "mcp") return cmdMcp(opt);
+        if (opt.command == "gui") return cmdGui(opt);
     } catch (const std::exception& e) {
         std::cerr << "오류: " << e.what() << "\n";
         return 1;
