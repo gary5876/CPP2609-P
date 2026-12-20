@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        working-directory: Sources
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release --parallel
+          build\Release\hanseek_tests.exe tests\fixtures
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Package
+        working-directory: Sources
+        run: |
+          mkdir HanSeek
+          copy build\Release\hanseek.exe HanSeek
+          copy release\README.txt HanSeek
+          copy third_party\miniz\LICENSE HanSeek\miniz-LICENSE.txt
+          Compress-Archive HanSeek HanSeek-${{ github.ref_name }}-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Sources/HanSeek-*.zip
+          if-no-files-found: error
+
+  unix:
+    strategy:
+      matrix:
+        include:
+          - {os: macos-latest, name: macos-universal, cc: 'cc -arch arm64 -arch x86_64', cxx: 'c++ -arch arm64 -arch x86_64', ldflags: ''}
+          - {os: ubuntu-latest, name: linux-x64, cc: cc, cxx: c++, ldflags: -static-libstdc++ -static-libgcc}
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        working-directory: Sources
+        run: make -j4 CC="${{ matrix.cc }}" CXX="${{ matrix.cxx }}" LDFLAGS="-pthread ${{ matrix.ldflags }}" all test
+      - name: Package
+        working-directory: Sources
+        run: |
+          mkdir HanSeek
+          cp bin/hanseek release/README.txt HanSeek
+          cp third_party/miniz/LICENSE HanSeek/miniz-LICENSE.txt
+          if [ "$RUNNER_OS" = macOS ]; then cp release/HanSeek.command HanSeek; lipo -info HanSeek/hanseek; fi
+          tar czf HanSeek-${{ github.ref_name }}-${{ matrix.name }}.tar.gz HanSeek
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: Sources/HanSeek-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, unix]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create ${{ github.ref_name }} files/* --title "HanSeek ${{ github.ref_name }}" --notes-file Sources/release/README.txt
