@@ -107,6 +107,15 @@ bool Filter::matches(const DocEntry& doc) const {
     return doc.modified >= after && doc.modified < before;
 }
 
+std::vector<std::string> parseFormats(const std::string& text) {
+    std::vector<std::string> formats;
+    std::string list = toLowerAscii(text) + ",";
+    for (std::size_t from = 0, to; (to = list.find(',', from)) != std::string::npos; from = to + 1) {
+        if (to > from) formats.push_back(list.substr(from, to - from));
+    }
+    return formats;
+}
+
 bool parseDate(const std::string& text, std::int64_t& out, int addDays) {
     if (text.size() != 10 || text[4] != '-' || text[7] != '-') return false;
     for (std::size_t i = 0; i < text.size(); ++i) {

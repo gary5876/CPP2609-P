@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,7 +13,8 @@
 namespace hanseek {
 
 struct IndexOptions {
-    unsigned threads = 0;  // 0이면 CPU 코어 수
+    unsigned threads = 0;           // 0이면 CPU 코어 수
+    std::mutex* fileLock = nullptr;  // 색인 파일 교체 중 잠금 (GUI에서 검색과 동시 실행)
 };
 
 struct IndexReport {
@@ -27,6 +29,9 @@ struct IndexReport {
     std::vector<std::pair<std::string, std::string>> failures;  // (경로, 이유)
     std::vector<std::string> missingRoots;                      // 열 수 없는 폴더, 기존 색인 유지
     double seconds = 0;
+    std::size_t paragraphs = 0;  // 전체 문단 수
+    std::size_t tokens = 0;      // 토큰 종류 수
+    std::string rebuildReason;   // 기존 색인을 버린 이유, 없으면 빈 문자열
 };
 
 // 색인 대상 파일
@@ -67,6 +72,11 @@ Index applyUpdate(Index previous, UpdatePlan plan, IndexReport& report, const In
 // 1단계와 2단계를 이어서 실행
 Index updateIndex(Index previous, const std::vector<std::filesystem::path>& roots, IndexReport& report,
                   const IndexOptions& options = {}, const ProgressFn& progress = nullptr);
+
+// 색인 파일 갱신: 열기, 비교, 추출, 저장. roots가 비면 기존 폴더 전체
+// 색인할 폴더가 하나도 없으면 false
+bool updateIndexFile(const std::filesystem::path& db, std::vector<std::filesystem::path> roots, bool full,
+                     IndexReport& report, const IndexOptions& options = {}, const ProgressFn& progress = nullptr);
 
 // 내용 해시 (FNV-1a 64비트)
 std::uint64_t contentHash(const std::vector<unsigned char>& bytes);

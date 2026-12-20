@@ -34,6 +34,9 @@ struct Filter {
 // "2026-11-01" -> 그날 0시 (현지 시각, Unix 초). 형식이 틀리면 false
 bool parseDate(const std::string& text, std::int64_t& out, int addDays = 0);
 
+// "hwp,PDF" -> {"hwp", "pdf"}
+std::vector<std::string> parseFormats(const std::string& text);
+
 struct SearchHit {
     std::uint32_t doc = 0;
     double score = 0;                       // BM25 점수

@@ -123,10 +123,7 @@ bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
                 return false;
             }
         } else if (argv[i] == "--type" && i + 1 < argv.size()) {
-            std::string list = toLowerAscii(argv[++i]) + ",";  // 쉼표로 여러 개
-            for (std::size_t from = 0, to; (to = list.find(',', from)) != std::string::npos; from = to + 1) {
-                if (to > from) opt.filter.formats.push_back(list.substr(from, to - from));
-            }
+            opt.filter.formats = parseFormats(argv[++i]);  // 쉼표로 여러 개
         } else if (argv[i] == "--folder" && i + 1 < argv.size()) {
             opt.filter.folder = canonicalUtf8(utf8ToPath(argv[++i]));
         } else if (argv[i] == "--after" && i + 1 < argv.size()) {
@@ -167,57 +164,25 @@ bool useColor() {
 }
 
 int cmdIndex(const Options& opt) {
-    std::filesystem::path db = utf8ToPath(opt.db);
-    std::error_code ec;
-    std::unique_ptr<MappedIndex> previous;
-    if (!opt.full && std::filesystem::exists(db, ec)) {
-        try {
-            previous = std::make_unique<MappedIndex>(db);
-        } catch (const ReadError& e) {
-            if (opt.args.empty()) throw;
-            std::cout << e.what() << ". 새로 색인합니다\n";
-        }
-    }
     std::vector<std::filesystem::path> roots;
-    for (const std::string& a : opt.args) {
-        if (!std::filesystem::is_directory(utf8ToPath(a), ec)) throw ReadError("폴더가 아닙니다: " + a);
-        roots.push_back(utf8ToPath(a));
-    }
-    if (roots.empty() && previous) {  // 폴더 생략: 기존 폴더 전체 갱신
-        for (const std::string& r : previous->roots()) roots.push_back(utf8ToPath(r));
-    }
-    if (roots.empty()) {
-        std::cerr << "색인할 폴더를 적으세요. 예: hanseek index ~/Documents\n";
-        return 2;
-    }
-
-    auto start = std::chrono::steady_clock::now();
+    for (const std::string& a : opt.args) roots.push_back(utf8ToPath(a));
     IndexOptions options;
     options.threads = opt.threads;
     IndexReport report;
-    UpdatePlan plan = previous ? planUpdate(previous->documents(), previous->failed(), previous->roots(), roots, report)
-                               : planUpdate({}, {}, {}, roots, report);
-    std::size_t paragraphs = previous ? previous->paragraphCount() : 0;
-    std::size_t tokens = previous ? previous->tokenCount() : 0;
-    if (plan.changed) {  // 바뀐 것이 있을 때만 기존 색인 전체를 읽음
-        Index index;
-        if (previous) index = Index::load(db);
-        previous.reset();  // Windows에서 파일 교체가 가능하도록 매핑 해제
-        bool tty = isTerminal(stderr);
-        index = applyUpdate(std::move(index), std::move(plan), report, options,
-                            [&](std::size_t done, std::size_t total) {
-                                if (tty) std::cerr << "\r읽은 문서: " << done << " / " << total << std::flush;
-                            });
-        if (tty) std::cerr << "\r                                        \r";
-        if (db.has_parent_path()) std::filesystem::create_directories(db.parent_path(), ec);
-        index.save(db);
-        paragraphs = index.paragraphCount();
-        tokens = index.tokenCount();
+    bool tty = isTerminal(stderr);
+    bool indexed = updateIndexFile(utf8ToPath(opt.db), roots, opt.full, report, options,
+                                   [&](std::size_t done, std::size_t total) {
+                                       if (tty) std::cerr << "\r읽은 문서: " << done << " / " << total << std::flush;
+                                   });
+    if (!indexed) {
+        std::cerr << "색인할 폴더를 적으세요. 예: hanseek index ~/Documents\n";
+        return 2;
     }
-    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (tty) std::cerr << "\r                                        \r";
+    if (!report.rebuildReason.empty()) std::cout << report.rebuildReason << ". 새로 색인합니다\n";
     std::cout << "색인 완료: 문서 " << report.indexed << "개 (신규 " << report.added << ", 변경 " << report.updated
-              << ", 재사용 " << report.unchanged << ", 삭제 " << report.removed << "), 문단 " << paragraphs
-              << "개, 토큰 " << tokens << "종류\n"
+              << ", 재사용 " << report.unchanged << ", 삭제 " << report.removed << "), 문단 " << report.paragraphs
+              << "개, 토큰 " << report.tokens << "종류\n"
               << "걸린 시간: " << std::fixed << std::setprecision(1) << report.seconds * 1000 << " ms";
     if (report.changed) std::cout << " (저장 포함, 스레드 " << report.threads << "개)";
     std::cout << "\n"

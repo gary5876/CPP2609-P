@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -114,6 +115,47 @@ Index extractAll(const std::vector<FileInfo>& files, std::vector<Outcome>& outco
 }
 
 }  // namespace
+
+bool updateIndexFile(const std::filesystem::path& db, std::vector<std::filesystem::path> roots, bool full,
+                     IndexReport& report, const IndexOptions& options, const ProgressFn& progress) {
+    auto start = std::chrono::steady_clock::now();
+    std::error_code ec;
+    std::unique_ptr<MappedIndex> previous;
+    if (!full && std::filesystem::exists(db, ec)) {
+        try {
+            previous = std::make_unique<MappedIndex>(db);
+        } catch (const ReadError& e) {
+            if (roots.empty()) throw;
+            report.rebuildReason = e.what();
+        }
+    }
+    for (const auto& r : roots) {
+        if (!std::filesystem::is_directory(r, ec)) throw ReadError("폴더가 아닙니다: " + pathToUtf8(r));
+    }
+    if (roots.empty() && previous) {  // 폴더 생략: 기존 폴더 전체 갱신
+        for (const std::string& r : previous->roots()) roots.push_back(utf8ToPath(r));
+    }
+    if (roots.empty()) return false;
+
+    UpdatePlan plan = previous ? planUpdate(previous->documents(), previous->failed(), previous->roots(), roots, report)
+                               : planUpdate({}, {}, {}, roots, report);
+    report.paragraphs = previous ? previous->paragraphCount() : 0;
+    report.tokens = previous ? previous->tokenCount() : 0;
+    if (plan.changed) {  // 바뀐 것이 있을 때만 기존 색인 전체를 읽음
+        Index index;
+        if (previous) index = Index::load(db);
+        previous.reset();  // Windows에서 파일 교체가 가능하도록 매핑 해제
+        index = applyUpdate(std::move(index), std::move(plan), report, options, progress);
+        if (db.has_parent_path()) std::filesystem::create_directories(db.parent_path(), ec);
+        std::unique_lock<std::mutex> lock;
+        if (options.fileLock != nullptr) lock = std::unique_lock<std::mutex>(*options.fileLock);
+        index.save(db);
+        report.paragraphs = index.paragraphCount();
+        report.tokens = index.tokenCount();
+    }
+    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return true;
+}
 
 std::uint64_t contentHash(const std::vector<unsigned char>& bytes) {
     std::uint64_t h = 14695981039346656037ull;

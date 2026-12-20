@@ -10,6 +10,7 @@
 #include "Indexer.h"
 #include "Searcher.h"
 #include "Utf.h"
+#include "Version.h"
 
 namespace hanseek {
 
@@ -106,7 +107,7 @@ Json McpServer::initialize(const Json& params) const {
     return Json::object(
         {{"protocolVersion", version},
          {"capabilities", Json::object({{"tools", Json::object()}})},
-         {"serverInfo", Json::object({{"name", "hanseek"}, {"version", "0.2.0"}})},
+         {"serverInfo", Json::object({{"name", "hanseek"}, {"version", kVersion}})},
          {"instructions",
           "사용자 컴퓨터의 HWP, HWPX, PDF, 텍스트 문서를 본문으로 검색한다. "
           "먼저 search로 문서를 찾고, 내용이 더 필요하면 get_text로 그 문서의 본문을 읽는다."}});
@@ -167,10 +168,7 @@ std::string McpServer::search(const Json& args) {
     Query query = parseQuery(requireString(args, "query"));
     if (query.terms.empty()) throw ToolError{"제외어만으로는 검색할 수 없습니다"};
     Filter filter;
-    std::string types = toLowerAscii(optionalString(args, "type")) + ",";
-    for (std::size_t from = 0, to; (to = types.find(',', from)) != std::string::npos; from = to + 1) {
-        if (to > from) filter.formats.push_back(types.substr(from, to - from));
-    }
+    filter.formats = parseFormats(optionalString(args, "type"));
     std::string folder = optionalString(args, "folder");
     if (!folder.empty()) filter.folder = canonicalUtf8(utf8ToPath(folder));
     std::string after = optionalString(args, "after"), before = optionalString(args, "before");
