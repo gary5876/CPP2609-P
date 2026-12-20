@@ -24,6 +24,9 @@ add_library(hanseek_core STATIC ${HANSEEK_SOURCES})
 target_include_directories(hanseek_core PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(hanseek_core PUBLIC miniz Threads::Threads)
+if(WIN32)
+  target_link_libraries(hanseek_core PUBLIC shell32 ws2_32)  # 파일 열기, 소켓
+endif()
 
 add_executable(hanseek src/main.cpp)
 target_link_libraries(hanseek PRIVATE hanseek_core)

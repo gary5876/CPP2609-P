@@ -1,10 +1,10 @@
 // HanSeek CLI
 //   hanseek index [폴더...] [--full] [--threads N] [--db 파일]
-//   hanseek search <검색어> [--type 형식] [--folder 폴더] [--after 날짜] [--before 날짜] [--limit N] [--db 파일]
+//   hanseek search <검색어> [--type 형식] [--folder 폴더] [--after 날짜] [--before 날짜] [--limit N] [--open N] [--db 파일]
 //   hanseek extract <파일>
 //   hanseek stats [--db 파일]
 //   hanseek mcp [--db 파일]
-#include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -17,6 +17,7 @@
 #include "Document.h"
 #include "Index.h"
 #include "Indexer.h"
+#include "Launcher.h"
 #include "McpServer.h"
 #include "Searcher.h"
 #include "Utf.h"
@@ -60,6 +61,7 @@ struct Options {
     std::size_t limit = 10;
     unsigned threads = 0;  // 0이면 CPU 코어 수
     bool full = false;     // 기존 색인을 버리고 새로 색인
+    std::size_t open = 0;  // 기본 프로그램으로 열 결과 번호, 0이면 열지 않음
     Filter filter;
 };
 
@@ -69,8 +71,9 @@ void printUsage() {
               << "  hanseek index [폴더...] [--full] [--threads N] [--db 파일]\n"
               << "                                         폴더 안의 HWP, HWPX, PDF, TXT 문서를 색인\n"
               << "                                         다시 실행하면 바뀐 파일만 갱신 (폴더 생략 가능)\n"
-              << "  hanseek search <검색어> [필터] [--limit N] [--db 파일]\n"
+              << "  hanseek search <검색어> [필터] [--limit N] [--open N] [--db 파일]\n"
               << "                                         색인에서 검색 (기본 10개)\n"
+              << "                                         --open 1은 첫 번째 결과를 기본 프로그램으로 열기\n"
               << "  hanseek extract <파일>                 문서 한 개의 본문을 출력\n"
               << "  hanseek stats [--db 파일]              색인 정보 출력\n"
               << "  hanseek mcp [--db 파일]                AI 에이전트용 MCP 서버 실행\n\n"
@@ -115,6 +118,11 @@ bool parseOptions(const std::vector<std::string>& argv, Options& opt) {
         } else if (argv[i] == "--limit" && i + 1 < argv.size()) {
             if (!parseNumber(argv[++i], opt.limit)) {
                 std::cerr << "--limit 뒤에는 숫자를 적으세요\n";
+                return false;
+            }
+        } else if (argv[i] == "--open" && i + 1 < argv.size()) {
+            if (!parseNumber(argv[++i], opt.open) || opt.open == 0) {
+                std::cerr << "--open 뒤에는 열 결과의 번호를 적으세요\n";
                 return false;
             }
         } else if (argv[i] == "--threads" && i + 1 < argv.size()) {
@@ -204,7 +212,7 @@ int cmdSearch(const Options& opt) {
     for (const std::string& a : opt.args) text += (text.empty() ? "" : " ") + a;
     Query query = parseQuery(text);
     MappedIndex index(utf8ToPath(opt.db));
-    SearchResult result = search(index, query, opt.limit, opt.filter);
+    SearchResult result = search(index, query, std::max(opt.limit, opt.open), opt.filter);
 
     bool color = useColor();
     std::string open = color ? "\033[1;33m" : "[", close = color ? "\033[0m" : "]";
@@ -224,6 +232,12 @@ int cmdSearch(const Options& opt) {
     }
     if (result.totalDocs > result.hits.size()) {
         std::cout << "\n... 외 " << result.totalDocs - result.hits.size() << "개 (--limit로 더 보기)\n";
+    }
+    if (opt.open > 0) {
+        if (opt.open > result.hits.size()) throw ReadError(std::to_string(opt.open) + "번 결과가 없습니다");
+        const std::string& path = index.documents()[result.hits[opt.open - 1].doc].path;
+        if (!openFile(path)) throw ReadError("파일을 열지 못했습니다: " + path);
+        std::cout << "\n" << opt.open << "번 결과를 열었습니다: " << displayPath(path) << "\n";
     }
     return 0;
 }
