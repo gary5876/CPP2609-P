@@ -31,6 +31,23 @@ jobs:
           build\Release\hanseek.exe search 장학금 --type pdf --db sample.idx
           build\Release\hanseek.exe stats --db sample.idx
           '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | build\Release\hanseek.exe mcp --db sample.idx
+      - name: GUI server
+        working-directory: Sources
+        run: |
+          $p = Start-Process build\Release\hanseek.exe -ArgumentList 'gui','--no-browser','--port','18765','--db','sample.idx' -RedirectStandardOutput gui.log -PassThru
+          Start-Sleep 2
+          $key = ((Get-Content gui.log -Encoding utf8)[0] -split '#')[1]
+          $api = { param($name, $body) Invoke-RestMethod "http://127.0.0.1:18765/api/$name" -Method Post -Headers @{'X-HanSeek-Token' = $key} -ContentType 'application/json; charset=utf-8' -Body $body }
+          $found = & $api search '{"query":"예산 집행"}'
+          "찾은 문서 $($found.total)개: $($found.hits[0].path)"
+          if ($found.total -lt 1) { exit 1 }
+          (& $api folders '{"path":"/"}').folders.path
+          & $api index '{"folders":[]}'
+          Start-Sleep 1
+          $state = & $api status '{}'
+          if ($state.job.failed -or $state.documents -lt 1) { exit 1 }
+          & $api quit '{}'
+          if (-not $p.WaitForExit(5000)) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: hanseek-windows
@@ -53,3 +70,13 @@ jobs:
           ./bin/hanseek index samples tests/fixtures --db sample.idx
           ./bin/hanseek search 예산 집행 --db sample.idx
           ./bin/hanseek stats --db sample.idx
+      - name: GUI server
+        working-directory: Sources
+        run: |
+          ./bin/hanseek gui --no-browser --port 18765 --db sample.idx > gui.log &
+          sleep 2
+          key=$(sed -n 's/.*#//p' gui.log)
+          api() { curl -sf -H "X-HanSeek-Token: $key" -d "$2" "http://127.0.0.1:18765/api/$1"; }
+          api search '{"query":"예산 집행"}' | grep -q '동아리_예산_집행_계획.hwpx'
+          api quit '{}'
+          wait
