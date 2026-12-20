@@ -7,11 +7,14 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "Document.h"
+#include "GuiServer.h"
+#include "HttpServer.h"
 #include "Index.h"
 #include "Indexer.h"
 #include "Json.h"
@@ -612,6 +615,7 @@ void testFilter() {
     auto count = [&](const Filter& f) { return search(idx, parseQuery("예산"), 20, f).totalDocs; };
     Filter f;
     CHECK(count(f) == 3);
+    CHECK(parseFormats("hwp,,PDF") == (std::vector<std::string>{"hwp", "pdf"}) && parseFormats("").empty());
     f.formats = {"hwp"};
     CHECK(count(f) == 2);
     f.formats = {"hwp", "pdf"};
@@ -716,6 +720,149 @@ void testMcp() {
               ["result"]["isError"].asBool());
 }
 
+void testIndexFile() {
+    TempDir dir("hanseek_test_file");
+    dir.write("docs/a.txt", "예산 집행");
+    std::filesystem::path docs = dir.path() / "docs", db = dir.path() / "new" / "t.idx";
+    IndexReport r;
+    CHECK(!updateIndexFile(db, {}, false, r));  // 색인한 폴더 없음
+    std::mutex lock;
+    IndexOptions options;
+    options.fileLock = &lock;
+    CHECK(updateIndexFile(db, {docs}, false, r, options));  // 색인 파일 폴더도 생성
+    CHECK(r.added == 1 && r.changed && r.paragraphs == 1 && std::filesystem::exists(db));
+    CHECK(lock.try_lock());  // 저장 뒤 잠금 해제
+    lock.unlock();
+
+    dir.write("docs/b.txt", "회의록");
+    IndexReport r2;
+    CHECK(updateIndexFile(db, {}, false, r2) && r2.added == 1 && r2.unchanged == 1);  // 폴더 생략
+    IndexReport r3;
+    CHECK(updateIndexFile(db, {}, false, r3) && !r3.changed && r3.paragraphs == 2);
+    bool threw = false;
+    try {
+        updateIndexFile(db, {dir.path() / "none"}, false, r3);
+    } catch (const ReadError&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    dir.write("new/t.idx", "깨진 색인");
+    IndexReport r4;
+    CHECK(updateIndexFile(db, {docs}, false, r4) && !r4.rebuildReason.empty() && r4.added == 2);
+}
+
+void testHttp() {
+    HttpRequest r;
+    CHECK(parseHttpHead("POST /api/search?x=1 HTTP/1.1\r\nHost: 127.0.0.1:80\r\nContent-Length:  12 ", r));
+    CHECK(r.method == "POST" && r.path == "/api/search");
+    CHECK(r.headers["host"] == "127.0.0.1:80" && r.headers["content-length"] == "12");
+    for (const char* bad : {"", "GET", "GET / ", "GET /", " / HTTP/1.1", "GET x HTTP/1.1", "GET / FTP/1.1",
+                            "GET / HTTP/1.1\r\nno colon", "GET / HTTP/1.1\r\n: x"}) {
+        HttpRequest out;
+        CHECK(!parseHttpHead(bad, out));
+    }
+}
+
+void testGui() {
+    TempDir dir("hanseek_test_gui");
+    std::filesystem::path a = dir.write("docs/예산.txt", "2026년 예산을 집행한 결과\n둘째 문단\n");
+    dir.write("docs/하위/회의.txt", "예산 회의록");
+    std::filesystem::path secret = dir.write("secret.txt", "색인 밖 문서");
+    std::vector<std::pair<std::string, bool>> opened;
+    GuiServer gui(dir.path() / "t.idx", "key", [&](const std::string& path, bool reveal) {
+        opened.emplace_back(path, reveal);
+        return true;
+    });
+    int status = 0;
+    auto request = [&](const std::string& path, const std::string& body, const std::string& token = "key",
+                       const std::string& host = "127.0.0.1:5000", const std::string& method = "POST") {
+        HttpRequest r;
+        r.method = method;
+        r.path = path;
+        r.headers = {{"host", host}, {"x-hanseek-token", token}};
+        r.body = body;
+        HttpResponse response = gui.handle(r);
+        status = response.status;
+        return response.body;
+    };
+    auto api = [&](const std::string& name, Json args) { return Json::parse(request("/api/" + name, args.dump())); };
+
+    // 접근 제한
+    CHECK(request("/", "", "", "127.0.0.1:5000", "GET").find("<!doctype html>") == 0 && status == 200);
+    request("/", "", "", "evil.example:5000", "GET");
+    CHECK(status == 403);
+    request("/api/status", "{}", "wrong");
+    CHECK(status == 403);
+    request("/api/status", "{}", "key", "127.0.0.1:5000", "GET");
+    CHECK(status == 405);
+    request("/none", "{}");
+    CHECK(status == 404);
+    request("/api/none", "{}");
+    CHECK(status == 404);
+    request("/api/search", "{깨진 JSON");
+    CHECK(status == 400);
+    std::string token = GuiServer::newToken();
+    CHECK(token.size() == 32 && token != GuiServer::newToken());
+
+    // 색인 전
+    CHECK(!api("status", Json::object())["ready"].asBool());
+    api("search", Json::object({{"query", "예산"}}));
+    CHECK(status == 500);
+    api("index", Json::object({{"folders", Json::array({"/없는/폴더"})}}));
+    CHECK(status == 400);
+    api("index", Json::object());
+    gui.waitForIndexing();
+    CHECK(api("status", Json::object())["job"]["failed"].asBool());
+
+    // 폴더 색인
+    api("index", Json::object({{"folders", Json::array({pathToUtf8(dir.path() / "docs")})}}));
+    CHECK(status == 200);
+    gui.waitForIndexing();
+    Json s = api("status", Json::object());
+    CHECK(s["ready"].asBool() && s["documents"].asNumber() == 2 && !s["job"]["running"].asBool());
+    CHECK(!s["job"]["failed"].asBool() && s["roots"].items().size() == 1);
+
+    // 검색, 강조 표시, 필터
+    Json r = api("search", Json::object({{"query", "예산 집행"}}));
+    CHECK(r["total"].asNumber() == 1 && r["hits"].items().size() == 1);
+    CHECK(r["hits"].items().at(0)["path"].asString() == canonicalUtf8(a));
+    CHECK(r["hits"].items().at(0)["snippets"].items().at(0)["text"].asString() == "2026년 \x01예산\x02을 \x01집행\x02한 결과");
+    CHECK(api("search", Json::object({{"query", "예산"}, {"type", "pdf"}}))["total"].asNumber() == 0);
+    CHECK(api("search", Json::object({{"query", "예산"}, {"limit", 1}}))["hits"].items().size() == 1);
+    for (Json bad : {Json::object({{"query", ""}}), Json::object({{"query", "-예산"}}), Json::object({{"query", 3}}),
+                     Json::object({{"query", "예산"}, {"after", "어제"}}), Json::object({{"query", "예산"}, {"limit", -1}})}) {
+        api("search", bad);
+        CHECK(status == 400);
+    }
+
+    // 본문 보기와 파일 열기는 색인한 문서만
+    r = api("text", Json::object({{"path", canonicalUtf8(a)}, {"from", 1}}));
+    CHECK(r["total"].asNumber() == 2 && r["paragraphs"].items().size() == 1);
+    CHECK(r["paragraphs"].items().at(0)["text"].asString() == "둘째 문단");
+    api("text", Json::object({{"path", canonicalUtf8(secret)}}));
+    CHECK(status == 404);
+    api("open", Json::object({{"path", canonicalUtf8(secret)}}));
+    CHECK(status == 404 && opened.empty());
+    api("open", Json::object({{"path", canonicalUtf8(a)}, {"reveal", true}}));
+    CHECK(status == 200 && opened.size() == 1 && opened[0].first == canonicalUtf8(a) && opened[0].second);
+    std::filesystem::remove(a);
+    api("open", Json::object({{"path", canonicalUtf8(a)}}));
+    CHECK(status == 404 && opened.size() == 1);  // 색인한 뒤 지운 파일
+
+    // 폴더 목록
+    r = api("folders", Json::object({{"path", pathToUtf8(dir.path() / "docs")}}));
+    CHECK(r["folders"].items().size() == 1 && r["folders"].items().at(0)["name"].asString() == "하위");
+    CHECK(!r["parent"].asString().empty());
+    api("folders", Json::object({{"path", "docs"}}));
+    CHECK(status == 404);
+
+    bool quit = false;
+    gui.onQuit([&] { quit = true; });
+    api("quit", Json::object());
+    CHECK(quit && status == 200);
+}
+
 void testPaths() {
     CHECK(isInside("/a/b/c.txt", "/a/b"));
     CHECK(!isInside("/a/bc/c.txt", "/a/b"));  // 이름 앞부분만 같은 폴더
@@ -757,6 +904,9 @@ int main(int argc, char** argv) {
         {"MCP 서버", testMcp},
         {"멀티스레드 색인", testThreads},
         {"증분 색인", testIncremental},
+        {"색인 파일 갱신", testIndexFile},
+        {"HTTP 요청 해석", testHttp},
+        {"GUI 서버", testGui},
     };
     int passedTests = 0;
     for (auto& t : tests) {
